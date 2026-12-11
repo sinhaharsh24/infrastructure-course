@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 274.0" role="img" aria-label="CDC pipeline from MySQL binlog through a CDC tool to an append-only log table, a materialized view and a deduplicated table"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="274.0" fill="#F2F4F6"/>
+        <defs><marker id="mk152" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="16" class="svg-title svg-accent">A TYPICAL CDC PATH</text>
+        <rect x="0" y="34" width="150" height="78" rx="9" class="fill-surface"/><rect x="0" y="34" width="150" height="78" rx="9" class="stroke-line"/>
+        <text x="10" y="56" class="svg-label svg-ink">MySQL</text>
+        <text x="10" y="73" class="svg-label svg-muted">source of truth</text>
+        <text x="10" y="90" class="svg-label svg-muted">binlog, ROW format</text>
+        <path d="M150 73 L181 73" class="stroke-muted" marker-end="url(#mk152)"/>
+        <rect x="185" y="34" width="150" height="78" rx="9" class="fill-surface"/><rect x="185" y="34" width="150" height="78" rx="9" class="stroke-line"/>
+        <text x="195" y="56" class="svg-label svg-ink">CDC tool</text>
+        <text x="195" y="73" class="svg-label svg-muted">acts as a replica</text>
+        <text x="195" y="90" class="svg-label svg-muted">reads every change</text>
+        <path d="M335 73 L366 73" class="stroke-muted" marker-end="url(#mk152)"/>
+        <rect x="370" y="34" width="170" height="78" rx="9" class="fill-surface"/><rect x="370" y="34" width="170" height="78" rx="9" class="stroke-line"/>
+        <text x="380" y="56" class="svg-label svg-ink">&lt;table&gt;_log</text>
+        <text x="380" y="73" class="svg-label svg-muted">every version kept</text>
+        <text x="380" y="90" class="svg-label svg-warn">append only</text>
+        <path d="M540 73 L571 73" class="stroke-muted" marker-end="url(#mk152)"/>
+        <rect x="575" y="34" width="130" height="78" rx="9" class="fill-surface"/><rect x="575" y="34" width="130" height="78" rx="9" class="stroke-line"/>
+        <text x="585" y="56" class="svg-label svg-ink">&lt;table&gt;_mv</text>
+        <text x="585" y="73" class="svg-label svg-muted">runs on insert</text>
+        <text x="585" y="90" class="svg-label svg-muted">adds _version</text>
+        <path d="M705 73 L736 73" class="stroke-muted" marker-end="url(#mk152)"/>
+        <rect x="740" y="34" width="160" height="78" rx="9" class="fill-sunken"/><rect x="740" y="34" width="160" height="78" rx="9" class="stroke-accent"/>
+        <text x="750" y="56" class="svg-label svg-ink">&lt;table&gt;</text>
+        <text x="750" y="73" class="svg-label svg-muted">newest per id</text>
+        <text x="750" y="90" class="svg-label svg-accent">query this one</text>
+        <text x="0" y="144" class="svg-label svg-ink">UPDATE order 7 twice:</text>
+        <rect x="185" y="128" width="355" height="66" rx="9" class="fill-surface"/><rect x="185" y="128" width="355" height="66" rx="9" class="stroke-line"/>
+        <text x="195" y="150" class="svg-label svg-ink">7 · created   7 · paid   7 · delivered</text>
+        <text x="195" y="167" class="svg-label svg-muted">three rows in the log</text>
+        <text x="195" y="184" class="svg-label svg-accent">nothing is ever overwritten</text>
+        <path d="M540 160 L736 160" class="stroke-muted" marker-end="url(#mk152)"/>
+        <rect x="740" y="128" width="160" height="66" rx="9" class="fill-sunken"/><rect x="740" y="128" width="160" height="66" rx="9" class="stroke-accent"/>
+        <text x="750" y="150" class="svg-label svg-ink">7 · delivered</text>
+        <text x="750" y="167" class="svg-label svg-muted">one row, after merge</text>
+        <text x="0" y="226" class="svg-label svg-warn">Between an insert and the next background merge, the final table can still hold all three.</text>
+      </svg>

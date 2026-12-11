@@ -1,0 +1,458 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Observability: logs, metrics and traces · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html" aria-current=page><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 13 of 16 · about 20 min</p><h1 id="observability-logs-metrics-and-traces">Observability: logs, metrics and traces</h1>
+<p>Monitoring tells you that something you predicted has gone wrong. <strong>Observability is being able to answer a question you did not predict</strong>, from the outside, without shipping new code. Logs, metrics and traces answer different questions, at very different prices. The skill is knowing which one to ask, and knowing what your own pipeline throws away before you get to look.</p>
+<h2 id="1-the-one-idea-each-signal-answers-a-different-question">1. The one idea: each signal answers a different question</h2>
+<p>You should know what an HTTP request and a container are. Lessons <a href="02-processes-vms-containers.html">02</a> and <a href="03-kubernetes.html">03</a> help, but are not required.</p>
+<p>Something is wrong in production. You have three kinds of evidence, and beginners usually reach for the wrong one first.</p>
+<figure><img src="../images/lesson-13-1.svg" alt="Metrics say that something is wrong, traces say where, logs say why" /><figcaption>Start on the left. Going straight to logs means searching a haystack before you know which field it is in.</figcaption></figure>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Signal</th>
+<th>Shape of the data</th>
+<th>Good question</th>
+<th>Bad question</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Metric</td>
+<td>A number with labels, sampled every N seconds</td>
+<td>&quot;What fraction of requests failed, per service, this hour?&quot;</td>
+<td>&quot;Which customer failed?&quot;</td>
+</tr>
+<tr>
+<td>Trace</td>
+<td>A tree of timed spans sharing one ID</td>
+<td>&quot;Which of these nine calls used the 3 seconds?&quot;</td>
+<td>&quot;Is the error rate rising?&quot;</td>
+</tr>
+<tr>
+<td>Log</td>
+<td>A timestamped record of one event</td>
+<td>&quot;What exactly was the error for request X?&quot;</td>
+<td>&quot;What is the p95 latency?&quot;</td>
+</tr>
+</tbody>
+</table></div>
+<p>A fourth signal is often forgotten: a <strong>profile or dump</strong>, which answers &quot;what is this process doing with its CPU, threads and memory <em>right now</em>&quot;. Section 7 covers it.</p>
+<blockquote class="rule">
+<p><strong>Rule: know what your pipeline drops.</strong> Every stage between the code and your screen filters something: log levels, shipper rules, sampling, retention. &quot;I found no log line&quot; is only evidence if you know the line would have been kept.</p>
+</blockquote>
+<h2 id="2-logs-from-a-print-statement-to-a-searchable-index">2. Logs: from a print statement to a searchable index</h2>
+<h3 id="structured-logging">Structured logging</h3>
+<p>A plain log line is written for humans. A structured line is written for machines that humans query.</p>
+<pre><code class="language-text"># plain: you must guess a regex for every question
+2024-03-05 10:04:11,120 [http-8] ERROR payments - charge failed for 4711 in 1320ms
+
+# structured: every field is already a column
+{"ts":"2024-03-05T10:04:11.120Z","level":"ERROR","service":"payments",
+ "trace_id":"9f2c...","event":"charge_failed","order_id":4711,"ms":1320}
+</code></pre>
+<p>With the second form you can ask for <code>event:charge_failed AND ms:&gt;1000</code>. Four habits make logs useful:</p>
+<ul>
+<li>A <strong>stable event name</strong> that contains no variables.</li>
+<li><strong>IDs as fields</strong>, above all a request or trace ID.</li>
+<li><strong>UTC timestamps</strong> with an explicit zone.</li>
+<li><strong>One event per line.</strong> A Java stack trace is fifty lines, and to a shipper that is fifty unrelated events unless it is told to join them.</li>
+</ul>
+<p>If your application writes plain text, every stage downstream must recover the structure with a regular expression, and every change to the format quietly breaks one.</p>
+<h3 id="the-shipping-pipeline">The shipping pipeline</h3>
+<figure><img src="../images/lesson-13-2.svg" alt="Log pipeline: app writes to stdout, node file, Fluent Bit, Elasticsearch, Kibana" /><figcaption>Five stages, and every one of them can lose the line you are looking for.</figcaption></figure>
+<p>Containers write to standard output. The container runtime saves that to a file on the node. A <strong>log shipper</strong> runs once per node (a DaemonSet), follows those files, adds Kubernetes labels and sends batches to a store. Why not have each application send logs directly? Because then every application needs the client library and the credentials, and when the log store is slow, the <em>application</em> is slow.</p>
+<h3 id="what-a-typical-setup-looks-like">What a typical setup looks like</h3>
+<pre><code class="language-ini"><span class="k">[SERVICE]</span>
+<span class="w">    </span><span class="na">storage.path      /var/fluent-bit/state</span>
+<span class="k">[INPUT]</span>
+<span class="w">    </span><span class="na">Name              tail</span>
+<span class="w">    </span><span class="na">Tag               kube.*</span>
+<span class="w">    </span><span class="na">Path              /var/log/containers/*.log</span>
+<span class="w">    </span><span class="na">multiline.parser  cri, docker</span>
+<span class="w">    </span><span class="na">storage.type      filesystem        # spill to disk, do not drop</span>
+<span class="k">[FILTER]</span>
+<span class="w">    </span><span class="na">Name              kubernetes</span>
+<span class="w">    </span><span class="na">Match             kube.*</span>
+<span class="k">[OUTPUT]</span>
+<span class="w">    </span><span class="na">Name              es</span>
+<span class="w">    </span><span class="na">Match             kube.*</span>
+<span class="w">    </span><span class="na">Host              logs.example.com</span>
+<span class="w">    </span><span class="na">Index             app-logs</span>
+<span class="w">    </span><span class="na">Write_Operation   create            # required for a data stream</span>
+<span class="w">    </span><span class="na">Suppress_Type_Name On</span>
+<span class="w">    </span><span class="na">Retry_Limit       False             # retry for ever...</span>
+<span class="w">    </span><span class="na">storage.total_limit_size  5G        # ...until this much is waiting</span>
+</code></pre>
+<p><code>storage.type</code>, <code>Retry_Limit</code> and <code>storage.total_limit_size</code> are <strong>backpressure</strong> decisions: what happens when Elasticsearch cannot keep up? Memory buffers fill, then disk buffers fill to the limit, and after that the oldest chunks are dropped. No setting makes loss impossible; you only choose where and how much.</p>
+<h3 id="data-streams-and-retention">Data streams and retention</h3>
+<p>A <strong>data stream</strong> is an append-only name in front of many hidden backing indices, each called <code>.ds-&lt;stream&gt;-&lt;date&gt;-&lt;generation&gt;</code>. You write to the stream; Elasticsearch <strong>rolls over</strong> to a fresh backing index when the current one is too old or too big. Old data is removed by dropping a whole index, which is nearly free, instead of deleting documents one at a time, which is slow.</p>
+<p>Index lifecycle management (ILM) moves each index through tiers. An illustrative policy:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Phase</th>
+<th>Starts</th>
+<th>What happens</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Hot</td>
+<td>At once; roll over at 1 day or 50 GB</td>
+<td>Fast disks, being written</td>
+<td>Recent logs are searched most</td>
+</tr>
+<tr>
+<td>Warm</td>
+<td>3 days</td>
+<td>Merged to one segment, best compression</td>
+<td>Read-only now, so optimise for reading</td>
+</tr>
+<tr>
+<td>Cold</td>
+<td>7 days</td>
+<td>Cheap disks, fewer replicas</td>
+<td>A disk failure may lose logs; accepted to save money</td>
+</tr>
+<tr>
+<td>Delete</td>
+<td>14 days</td>
+<td>Index dropped</td>
+<td>Cost</td>
+</tr>
+</tbody>
+</table></div>
+<p>Ages count from <strong>rollover</strong>, not from when a line was written. A line written at the start of a day can therefore live a day longer than the policy seems to say.</p>
+<p>Cost explains these rules. Logs are usually the most expensive of the three signals, because you pay for every byte written and again for every replica of it.</p>
+<h2 id="3-what-a-pipeline-throws-away-on-purpose">3. What a pipeline throws away on purpose</h2>
+<p>Because of that volume, mature shippers collect a pile of drop rules. Here is a typical one:</p>
+<pre><code class="language-ini"><span class="k">[FILTER]</span>
+<span class="w">    </span><span class="na">Name     grep</span>
+<span class="w">    </span><span class="na">Match    kube.*</span>
+<span class="w">    </span><span class="na">Exclude  log ^.*"GET /healthz.* 200</span>
+</code></pre>
+<p>Three kinds of rule change how you investigate:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Rule</th>
+<th>Effect on you</th>
+<th>Where to look instead</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>INFO lines from a noisy namespace dropped</td>
+<td>An INFO line you added never reaches the search screen</td>
+<td><code>kubectl logs</code>, soon; or log it at WARN</td>
+</tr>
+<tr>
+<td>Access-log lines with a 2xx or 3xx code dropped</td>
+<td>You cannot prove that a successful request happened</td>
+<td>The gateway pod's own logs, while they last</td>
+</tr>
+<tr>
+<td>Only 1 in 10 lines kept (sampling)</td>
+<td>Counts in the log store are wrong</td>
+<td>A metric</td>
+</tr>
+</tbody>
+</table></div>
+<p>Watch for unanchored patterns. A rule matching <code>shop</code> also matches <code>shop-api</code> and <code>workshop</code>. <code>^shop$</code> matches only <code>shop</code>.</p>
+<blockquote class="trap">
+<p><strong>Trap: drop rules are comments about the past.</strong> Each made sense on the day, often during a disk emergency. Before you rely on the <em>absence</em> of a line, open the filter file and read it. It takes two minutes.</p>
+</blockquote>
+<h2 id="4-metrics-cheap-numbers-if-you-control-the-labels">4. Metrics: cheap numbers, if you control the labels</h2>
+<h3 id="the-pull-model">The pull model</h3>
+<p>Prometheus does not wait for services to send it numbers. Every service exposes its current values as plain text on a URL, usually <code>/metrics</code>, and Prometheus fetches (&quot;scrapes&quot;) each one on a timer. Pulling has a useful side effect: <strong>if the scrape fails, Prometheus knows</strong>. It records <code>up = 0</code> for that target, so a dead service produces a signal rather than silence.</p>
+<p>Software that cannot expose that page itself (Kafka, Redis, MySQL) gets an <strong>exporter</strong>, a small program beside it that translates. Short-lived jobs may finish between two scrapes, so they push to a <strong>Pushgateway</strong> that holds the last value for collection.</p>
+<pre><code class="language-yaml"><span class="c1"># prometheus.yml</span>
+<span class="nt">global</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">scrape_interval</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">60s</span>
+<span class="nt">scrape_configs</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">job_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">shop-api</span>
+<span class="w">    </span><span class="nt">static_configs</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">targets</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"10.0.0.21:8080"</span><span class="p p-Indicator">]</span>
+</code></pre>
+<p>Configuration is code without a compiler: a mistyped job selector can silently scrape nothing. An alert on &quot;fewer targets than expected&quot; is worth more than careful proofreading.</p>
+<h3 id="four-metric-types">Four metric types</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Type</th>
+<th>Behaviour</th>
+<th>Example</th>
+<th>How to read it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Counter</td>
+<td>Only goes up; resets to 0 on restart</td>
+<td><code>http_requests_total</code></td>
+<td>Always through <code>rate()</code></td>
+</tr>
+<tr>
+<td>Gauge</td>
+<td>Goes up and down</td>
+<td>Queue depth, memory in use</td>
+<td>Directly</td>
+</tr>
+<tr>
+<td>Histogram</td>
+<td>Counts observations into buckets</td>
+<td><code>http_request_duration_seconds</code></td>
+<td><code>histogram_quantile()</code></td>
+</tr>
+<tr>
+<td>Summary</td>
+<td>Quantiles computed inside each process</td>
+<td>Client-side p99</td>
+<td>Quantiles cannot be combined across pods, so avoid</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="rate-the-function-to-understand-first"><code>rate()</code>, the function to understand first</h3>
+<p>A counter's raw value is meaningless: &quot;4,000,000 requests since this pod started&quot;. <code>rate(x[5m])</code> gives the average per-second increase over the last five minutes, and it detects resets, so a restart does not appear as a huge negative spike.</p>
+<pre><code class="language-promql"><span class="c1"># error ratio per service</span>
+<span class="k">sum</span><span class="w"> </span><span class="k">by</span><span class="w"> </span><span class="o">(</span><span class="nv">service</span><span class="o">)</span><span class="w"> </span><span class="o">(</span><span class="kr">rate</span><span class="o">(</span><span class="nv">http_requests_total</span><span class="p">{</span><span class="nl">code</span><span class="o">=~</span><span class="p">"</span><span class="s">5..</span><span class="p">"}[</span><span class="s">5m</span><span class="p">]</span><span class="o">))</span>
+<span class="w">  </span><span class="o">/</span><span class="w"> </span><span class="k">sum</span><span class="w"> </span><span class="k">by</span><span class="w"> </span><span class="o">(</span><span class="nv">service</span><span class="o">)</span><span class="w"> </span><span class="o">(</span><span class="kr">rate</span><span class="o">(</span><span class="nv">http_requests_total</span><span class="p">[</span><span class="s">5m</span><span class="p">]</span><span class="o">))</span>
+</code></pre>
+<ul>
+<li><strong>The window must hold at least two scrapes.</strong> At a 60 s interval, <code>rate(x[1m])</code> usually returns nothing. Use four times the interval or more, so <code>[5m]</code>.</li>
+<li><strong>Rate first, then sum.</strong> Summing raw counters hides individual resets.</li>
+<li><strong>Average ratios by summing both halves first.</strong> Averaging each pod's error percentage gives an idle pod the same vote as a busy one.</li>
+</ul>
+<h3 id="histograms-and-why-your-p95-may-be-an-estimate">Histograms, and why your p95 may be an estimate</h3>
+<p>A histogram does not store latencies. It stores how many were at or below each bucket edge. Suppose the edges are:</p>
+<pre><code class="language-text">0.02, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0      (seconds)
+</code></pre>
+<p>There is nothing between 100 ms and 500 ms. If the true p95 moves from 150 ms to 400 ms, both land in the same bucket, and Prometheus assumes values are spread evenly between the edges. The graph shows a number with three decimal places that is <em>mostly an artefact of the bucket edges</em>. Put edges close together around the value you promise. (Prometheus's newer native histograms choose fine-grained buckets for you.)</p>
+<h3 id="cardinality-the-bill-you-do-not-see">Cardinality: the bill you do not see</h3>
+<p>Every distinct combination of label values is a separate <strong>time series</strong>, held in memory. Series multiply:</p>
+<pre><code class="language-text">routes × status codes × pods × series each
+  200  ×      5       ×  30  ×   1     =   30,000 series   (a counter)
+  200  ×      1       ×  30  ×  11     =   66,000 series   (an 8-bucket histogram)
+</code></pre>
+<p>Eight buckets make eleven series because Prometheus adds <code>+Inf</code>, <code>_sum</code> and <code>_count</code>. Now add a <code>customer_id</code> label with 100,000 values. The server runs out of memory. Labels must be <strong>small, bounded sets</strong>: method, status, region. Never an ID, an email or a raw URL.</p>
+<p>The common defence is a keep-list or drop-list applied at collection time:</p>
+<pre><code class="language-yaml"><span class="nt">metric_relabel_configs</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">source_labels</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">__name__</span><span class="p p-Indicator">]</span>
+<span class="w">    </span><span class="nt">regex</span><span class="p">:</span><span class="w"> </span><span class="s">"jvm_gc_.*_bucket|debug_.*"</span>
+<span class="w">    </span><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">drop</span>
+</code></pre>
+<h3 id="instrumenting-a-service-and-grafana">Instrumenting a service, and Grafana</h3>
+<p>Modern Spring services expose metrics through Actuator and Micrometer; most languages have an equivalent. Prefer instrumentation in <strong>one shared place</strong>, such as a filter or interceptor around every handler. New endpoints then get metrics without anyone remembering. Label by route template (<code>/orders/{id}</code>), never the actual path.</p>
+<p>Grafana stores no measurements. It sends queries to Prometheus, Elasticsearch or a database and draws the answers. Two habits make a dashboard useful: put the user-visible symptom at the top left, and version it in git. Provisioned dashboards with <code>allowUiUpdates: false</code> cannot be fixed by hand and then lost at the next restart.</p>
+<h2 id="5-tracing">5. Tracing</h2>
+<p>A <strong>trace</strong> follows one request across services. It is made of <strong>spans</strong>. Each span has a name, a start and end time, a parent, and attributes. The parent links turn a flat list into a tree, and the tree shows at a glance which call ate the time.</p>
+<p>The hard part is <strong>context propagation</strong>: service B must know it is working on behalf of service A's request. With the W3C standard, A adds one HTTP header:</p>
+<pre><code class="language-text">traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             #  trace ID (same for all hops)     parent span      sampled?
+</code></pre>
+<p>If any hop fails to forward it, the trace splits in two there. Async work is where this usually breaks. A Kafka message, a thread pool and a scheduled job all start with no incoming header, so the ID must be put in the message or handed to the new thread deliberately.</p>
+<p><strong>OpenTelemetry</strong> is the vendor-neutral standard: libraries create the spans, and a <strong>collector</strong> receives, processes and exports them. Because tracing everything is expensive, systems <strong>sample</strong>. <em>Head</em> sampling decides at the start (cheap, but may miss the one bad request). <em>Tail</em> sampling waits for the whole trace and keeps slow or failed ones (better, but must buffer).</p>
+<h3 id="a-collector-read-carefully">A collector, read carefully</h3>
+<pre><code class="language-yaml"><span class="nt">service</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">pipelines</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">traces</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">receivers</span><span class="p">:</span><span class="w">  </span><span class="p p-Indicator">[</span><span class="nv">otlp</span><span class="p p-Indicator">]</span>
+<span class="w">      </span><span class="nt">processors</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">memory_limiter</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">batch</span><span class="p p-Indicator">]</span>
+<span class="w">      </span><span class="nt">exporters</span><span class="p">:</span><span class="w">  </span><span class="p p-Indicator">[</span><span class="nv">debug</span><span class="p p-Indicator">]</span><span class="w">         </span><span class="c1"># prints to the collector's own log, then discards</span>
+<span class="w">    </span><span class="nt">metrics</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">receivers</span><span class="p">:</span><span class="w">  </span><span class="p p-Indicator">[</span><span class="nv">otlp</span><span class="p p-Indicator">]</span>
+<span class="w">      </span><span class="nt">exporters</span><span class="p">:</span><span class="w">  </span><span class="p p-Indicator">[</span><span class="nv">prometheus</span><span class="p p-Indicator">]</span><span class="w">    </span><span class="c1"># stored and useful</span>
+</code></pre>
+<p>This is a tutorial default, and it has a catch: <strong>the trace pipeline ends nowhere.</strong> <code>debug</code> is for testing. A service can be correctly instrumented and send perfect spans, and you still cannot look one up. The exporter must point at a real backend, such as Tempo or Jaeger.</p>
+<p>The application side has a twin trap. Calling a tracing API with no SDK registered does nothing, silently, by design.</p>
+<blockquote class="trap">
+<p><strong>Trap: a pipeline that accepts everything and stores nothing.</strong> Every health check on that collector is green. The only test that notices is an end-to-end one: make a request, then find its trace. Test observability the way you test backups, by restoring.</p>
+</blockquote>
+<h2 id="6-what-to-measure-and-when-to-wake-someone">6. What to measure, and when to wake someone</h2>
+<h3 id="golden-signals-red-and-use">Golden signals, RED and USE</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Method</th>
+<th>Apply it to</th>
+<th>Watch</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Four golden signals</td>
+<td>Any user-facing service</td>
+<td>Latency, traffic, errors, saturation</td>
+</tr>
+<tr>
+<td>RED</td>
+<td>Each request-driven service</td>
+<td><strong>R</strong>ate, <strong>E</strong>rrors, <strong>D</strong>uration</td>
+</tr>
+<tr>
+<td>USE</td>
+<td>Each resource (disk, CPU, pool)</td>
+<td><strong>U</strong>tilisation, <strong>S</strong>aturation, <strong>E</strong>rrors</td>
+</tr>
+</tbody>
+</table></div>
+<p>RED is what your callers feel. USE explains why. Saturation deserves special attention, because it moves <em>first</em>: a connection pool with 40 waiting threads predicts the latency you will see in a minute. Measure the latency of failures separately from successes. An outage where everything fails in 2 ms makes the average latency look wonderful.</p>
+<h3 id="symptoms-not-causes">Symptoms, not causes</h3>
+<p>Page a person for something users feel, or will feel soon. High CPU is not a symptom; slow checkout is. Cause-based alerts fire when nothing is wrong and stay silent for causes you did not imagine. Keep the causes on dashboards, for the person the symptom woke.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Example alert (numbers illustrative)</th>
+<th>Kind</th>
+<th>Why it is designed that way</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Over 5% of payment responses are 5xx for 10 min, <strong>and</strong> traffic over 1 request/s</td>
+<td>Symptom, page</td>
+<td>The traffic floor stops one failure out of two at 3 a.m. from paging</td>
+</tr>
+<tr>
+<td><code>orders</code> under 1 request/s for 15 min, when normal is 100</td>
+<td>Symptom, page</td>
+<td>Catches total silence: zero requests also means zero errors</td>
+</tr>
+<tr>
+<td>p95 above 1 s for 15 min</td>
+<td>Symptom, ticket</td>
+<td>Slow is not down</td>
+</tr>
+<tr>
+<td>Node memory under 5% free for 30 min</td>
+<td>Cause, ticket</td>
+<td>Nobody is woken for a node</td>
+</tr>
+<tr>
+<td>The exporter behind your workload alerts is not scraped</td>
+<td>Meta, page</td>
+<td>Every workload alert is blind without it</td>
+</tr>
+</tbody>
+</table></div>
+<p>Two design points. Take thresholds from history: if normal node churn peaks at 4, alert at 8, not at 1. And use <strong>inhibition</strong> rules to suppress the consequences when the cause is already firing, so a node failure sends one page instead of sixty.</p>
+<h3 id="how-long-until-you-know">How long until you know?</h3>
+<pre><code class="language-text">scrape wait           up to 60 s
+rate window           about 5 min to fill with bad data
+rule evaluation       up to 60 s
+for: 10m              10 min
+group_wait            30 s
+                      ≈ 12 to 17 minutes after users first notice
+</code></pre>
+<p>Every one of those numbers trades speed against false alarms. Add them up for your own alert. It is usually longer than people guess.</p>
+<h3 id="slos-and-burn-rates">SLOs and burn rates</h3>
+<p>A <strong>service level objective</strong> turns &quot;reliable&quot; into a number: 99.9% of requests succeed over 30 days. The remaining 0.1% is the <strong>error budget</strong>, about 43 minutes of total failure a month. Alerting on how fast you spend it beats any fixed threshold. A common pairing: page if the last hour burned about 14 times faster than sustainable, and open a ticket if the last three days burned at or above the sustainable rate.</p>
+<h2 id="7-when-the-dashboard-is-green-looking-inside-a-jvm">7. When the dashboard is green: looking inside a JVM</h2>
+<p>Some failures live inside one process. Three tools cover most of them.</p>
+<ul>
+<li><strong>Thread dump</strong> (<code>jstack PID</code>): every thread and the line it is on. Use it for &quot;hung&quot;, &quot;stuck&quot;, &quot;slow&quot; and &quot;too many threads&quot;. Take <strong>three, ten seconds apart</strong>. A thread on the same line in all three is probably stuck; one dump cannot tell you that.</li>
+<li><strong>Heap dump</strong> (<code>jmap -dump:live,format=b,file=heap.hprof PID</code>): every object in memory. Use it for &quot;memory grows&quot;. It pauses the process and contains customer data, so treat the file as a secret.</li>
+<li><strong>GC log</strong>: the history of memory pressure. Turn it on <em>before</em> you need it, and check the directory exists. Frequent full collections that free little mean the heap is too small or leaking.</li>
+</ul>
+<h3 id="worked-example-the-pod-that-was-running-but-deaf">Worked example: the pod that was Running but deaf</h3>
+<p>In an invented shop, <code>email-worker</code> stops sending order confirmations. Its pod is <code>Running</code> with no restarts.</p>
+<pre><code class="language-console"><span class="gp">$ </span>jstack<span class="w"> </span><span class="m">1</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-c<span class="w"> </span><span class="s1">'idle-connection-monitor'</span>
+<span class="go">2000</span>
+<span class="gp">$ </span>jstack<span class="w"> </span><span class="m">1</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-c<span class="w"> </span><span class="s1">'"email-listener'</span>
+<span class="go">3          # should be 10</span>
+</code></pre>
+<ol>
+<li><strong>The leak:</strong> the code builds a new HTTP client for every email. Each client starts a monitor thread that is never closed.</li>
+<li><strong>The consequence:</strong> the JVM runs out of memory. The error lands on whichever thread asks next, and listener threads die one by one.</li>
+<li><strong>The silence:</strong> other threads keep working, so the process never exits. There is no liveness probe that checks listeners, so nothing restarts it.</li>
+</ol>
+<p>A JVM starved of memory may not answer <code>jstack</code> at all. The operating system's view still works:</p>
+<pre><code class="language-console"><span class="gp">$ </span>ls<span class="w"> </span>/proc/1/task<span class="w"> </span><span class="p">|</span><span class="w"> </span>wc<span class="w"> </span>-l<span class="w">                       </span><span class="c1"># count threads</span>
+<span class="gp">$ </span>cat<span class="w"> </span>/proc/1/task/*/comm<span class="w"> </span><span class="p">|</span><span class="w"> </span>sort<span class="w"> </span><span class="p">|</span><span class="w"> </span>uniq<span class="w"> </span>-c<span class="w">      </span><span class="c1"># group them by name</span>
+</code></pre>
+<p>Now a twist. The team fixes the leak, and the thread count goes flat. Listeners <em>still</em> die, because the heap was too small as well. <strong>A fix that makes one graph flat has not fixed the symptom until the symptom's graph is flat.</strong></p>
+<h2 id="8-where-it-bites-evidence-that-expired-or-never-existed">8. Where it bites: evidence that expired or never existed</h2>
+<h3 id="worked-example-a-logs-are-not-an-audit-trail">Worked example A: logs are not an audit trail</h3>
+<p>A customer disputes a delivery fee that nobody remembers setting. The change-history table has no row for it. One ordinary application log line shows who set the value, six days ago, and log retention is seven days. <strong>Asked two days later, the question would have had no answer.</strong> If money depends on it, write a durable record.</p>
+<h3 id="worked-example-b-the-caller-that-logged-nowhere">Worked example B: the caller that logged nowhere</h3>
+<p>Some <code>invoices</code> requests stay <code>PENDING</code> for ever. Something consumes them, but no pod logs the work. The answer comes from the <em>other side</em>: the gateway's access log shows a caller at 192.0.2.40, an old VM that runs a copy of the worker. Its logs were never shipped, so searching the log store finds nothing, and nothing suggests that anything is missing. The worker itself read a row, got null, and returned success without logging. <strong>An <code>else</code> with no log line is an outage with no evidence.</strong></p>
+<blockquote class="rule">
+<p><strong>Rule: log both ends.</strong> When a system goes quiet, look at what its callers and callees recorded. The absence of logs in one place is often visible as the presence of logs in another.</p>
+</blockquote>
+<h3 id="worked-example-c-the-alert-that-could-not-fire">Worked example C: the alert that could not fire</h3>
+<p>A consumer stops. The lag alert needs a backlog of 100,000 messages, but the topic receives 500 a day, so it would fire in about six months. Worse, a group with no saved offsets may report no lag series at all, and a comparison against missing data is <em>not false, it is empty</em>, so the alert stays quiet.</p>
+<p>The fix is a different question: not &quot;is the queue long?&quot; but &quot;<strong>when did this last do useful work?</strong>&quot;</p>
+<pre><code class="language-promql"><span class="c1"># fires on silence, which thresholds cannot see</span>
+<span class="kr">time</span><span class="o">()</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="k">max</span><span class="o">(</span><span class="nv">last_row_written_timestamp_seconds</span><span class="p">{</span><span class="nl">table</span><span class="o">=</span><span class="p">"</span><span class="s">daily_sales</span><span class="p">"}</span><span class="o">)</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">7200</span>
+<span class="kr">absent</span><span class="o">(</span><span class="nv">up</span><span class="p">{</span><span class="nl">job</span><span class="o">=</span><span class="p">"</span><span class="s">kafka-exporter</span><span class="p">"}</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">1</span><span class="o">)</span>
+</code></pre>
+<h3 id="worked-example-d-alerts-that-fire-into-nothing">Worked example D: alerts that fire into nothing</h3>
+<p>Alert rules are copied to a new Grafana, but the webhook secrets are not, so the placeholder text is loaded instead. Rules evaluate perfectly and every delivery fails. <strong>An alert is not done until you have watched it reach a phone.</strong> The standard guard is a <em>watchdog</em>: an alert that always fires, sent to an outside service that shouts when it <em>stops</em> arriving.</p>
+<h2 id="9-practice">9. Practice</h2>
+<p><strong>Q1.</strong> You add an INFO log to confirm a code path runs. The shipper drops INFO lines from your namespace, and nothing appears in Kibana. Has the code run?</p>
+<details><summary>Reasoning</summary>
+<p>Unknown. The line would be missing either way. Check <code>kubectl logs</code> soon after, or log at WARN temporarily, or better, add a counter: &quot;how often does this path run&quot; is a metric question.</p>
+</details>
+<p><strong>Q2.</strong> A dashboard plots <code>rate(requests_total[1m])</code> at a 60-second scrape interval. The graph is mostly gaps. Why?</p>
+<details><summary>Reasoning</summary>
+<p><code>rate</code> needs at least two samples inside the window. With one sample a minute, a one-minute window usually holds one. Use <code>[5m]</code>. It will be smoother and slower to react, which is the price of scraping every 60 s.</p>
+</details>
+<p><strong>Q3.</strong> A colleague wants to add <code>customer_id</code> as a label on the latency histogram, &quot;so we can find slow customers&quot;. What do you say?</p>
+<details><summary>Reasoning</summary>
+<p>With 11 series per customer, per route, per pod, it would create millions of series. It is also the wrong signal: &quot;which customer&quot; is a log or trace question. Log <code>customer_id</code> with the duration and query for the slowest, or add an <em>exemplar</em> (a trace ID attached to a bucket) linking the metric to one request.</p>
+</details>
+<p><strong>Q4.</strong> Errors are at 0%, latency is excellent, and customers say the site is down. What has probably happened, and which alert would have caught it?</p>
+<details><summary>Reasoning</summary>
+<p>Traffic is not reaching you. DNS, the load balancer or a gateway in front is failing, so your service sees no requests and therefore no errors. A traffic-floor alert catches it, and so does a synthetic check from outside. Always alert on <em>too little</em> as well as too much.</p>
+</details>
+<h2 id="10-cheat-sheet">10. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>You want to know</th>
+<th>Use</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Is it broken, since when?</td>
+<td><code>sum(rate(x_total{code=~&quot;5..&quot;}[5m])) / sum(rate(x_total[5m]))</code></td>
+</tr>
+<tr>
+<td>p95 latency</td>
+<td><code>histogram_quantile(0.95, sum by (le) (rate(x_bucket[5m])))</code></td>
+</tr>
+<tr>
+<td>Has it gone silent?</td>
+<td><code>absent(up{job=&quot;x&quot;} == 1)</code>, or <code>time() - last_success_timestamp_seconds</code></td>
+</tr>
+<tr>
+<td>Is a target being scraped?</td>
+<td>The <code>up</code> metric; the Prometheus <code>/targets</code> page</td>
+</tr>
+<tr>
+<td>What exactly failed?</td>
+<td>Kibana, filtered by namespace, then by ID, inside the retention window</td>
+</tr>
+<tr>
+<td>A line Kibana does not have</td>
+<td><code>kubectl logs POD</code>, and <code>--previous</code> after a crash</td>
+</tr>
+<tr>
+<td>Why is this JVM stuck?</td>
+<td><code>jstack PID</code>, three times, 10 s apart</td>
+</tr>
+<tr>
+<td>How many threads, when jstack hangs</td>
+<td><code>ls /proc/PID/task</code>, and count the entries</td>
+</tr>
+<tr>
+<td>Which metric has the most series?</td>
+<td><code>topk(10, count by (__name__) ({__name__=~&quot;.+&quot;}))</code> (expensive: run rarely)</td>
+</tr>
+<tr>
+<td>Who called me?</td>
+<td><code>x-forwarded-for</code> in the gateway access log</td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="12-batch-jobs-scheduling.html"><small>Previous</small>Batch jobs and scheduling</a><a class="nx" href="14-resilience-patterns.html"><small>Next</small>Resilience patterns</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-each-signal-answers-a-different-question">1. The one idea: each signal answers a different question</a></li><li><a href="#2-logs-from-a-print-statement-to-a-searchable-index">2. Logs: from a print statement to a searchable index</a></li><li><a href="#3-what-a-pipeline-throws-away-on-purpose">3. What a pipeline throws away on purpose</a></li><li><a href="#4-metrics-cheap-numbers-if-you-control-the-labels">4. Metrics: cheap numbers, if you control the labels</a></li><li><a href="#5-tracing">5. Tracing</a></li><li><a href="#6-what-to-measure-and-when-to-wake-someone">6. What to measure, and when to wake someone</a></li><li><a href="#7-when-the-dashboard-is-green-looking-inside-a-jvm">7. When the dashboard is green: looking inside a JVM</a></li><li><a href="#8-where-it-bites-evidence-that-expired-or-never-existed">8. Where it bites: evidence that expired or never existed</a></li><li><a href="#9-practice">9. Practice</a></li><li><a href="#10-cheat-sheet">10. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 259.0" role="img" aria-label="Metrics say that something is wrong, traces say where, logs say why"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="259.0" fill="#F2F4F6"/>
+        <defs><marker id="mk131" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="16" class="svg-title svg-accent">AN INVESTIGATION NARROWS</text>
+        <rect x="0" y="34" width="270" height="96" rx="9" class="fill-surface"/><rect x="0" y="34" width="270" height="96" rx="9" class="stroke-line"/>
+        <text x="10" y="56" class="svg-label svg-ink">METRICS</text>
+        <text x="10" y="73" class="svg-label svg-muted">Is something wrong? Since when?</text>
+        <text x="10" y="90" class="svg-label svg-accent">numbers over time</text>
+        <text x="10" y="107" class="svg-label svg-accent">cheap: cost = number of series</text>
+        <path d="M270 80 L311 80" class="stroke-muted" marker-end="url(#mk131)"/>
+        <rect x="315" y="34" width="270" height="96" rx="9" class="fill-surface"/><rect x="315" y="34" width="270" height="96" rx="9" class="stroke-line"/>
+        <text x="325" y="56" class="svg-label svg-ink">TRACES</text>
+        <text x="325" y="73" class="svg-label svg-muted">Where in the chain is it?</text>
+        <text x="325" y="90" class="svg-label svg-accent">one request, every hop</text>
+        <text x="325" y="107" class="svg-label svg-accent">medium: usually sampled</text>
+        <path d="M585 80 L626 80" class="stroke-muted" marker-end="url(#mk131)"/>
+        <rect x="630" y="34" width="270" height="96" rx="9" class="fill-sunken"/><rect x="630" y="34" width="270" height="96" rx="9" class="stroke-accent"/>
+        <text x="640" y="56" class="svg-label svg-ink">LOGS</text>
+        <text x="640" y="73" class="svg-label svg-muted">Why did it happen?</text>
+        <text x="640" y="90" class="svg-label svg-accent">one event, full detail</text>
+        <text x="640" y="107" class="svg-label svg-accent">dear: cost = bytes written</text>
+        <text x="0" y="160" class="svg-label svg-ink">&quot;5xx rose to 8% at 14:05&quot;</text>
+        <text x="315" y="160" class="svg-label svg-ink">&quot;the slow span is checkout → orders&quot;</text>
+        <text x="630" y="160" class="svg-label svg-ink">&quot;card declined: code 51&quot;</text>
+        <text x="0" y="195" class="svg-label svg-warn">cannot say which user</text>
+        <text x="315" y="195" class="svg-label svg-warn">cannot say what the code was thinking</text>
+        <text x="630" y="195" class="svg-label svg-warn">cannot say how common it is</text>
+      </svg>

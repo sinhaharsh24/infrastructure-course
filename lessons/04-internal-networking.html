@@ -1,0 +1,545 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Internal networking and service discovery · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html" aria-current=page><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 04 of 16 · about 20 min</p><h1 id="internal-networking-and-service-discovery">Internal networking and service discovery</h1>
+<p>Inside a private network, the same service name can resolve to different addresses depending on which machine asks, and the address you get may not be a machine at all. Most internal connection failures come down to two questions: did I get the right address, and can a packet get there and back? The habit to take away: <strong>always ask &quot;resolved by whom, from where?&quot; before you ask &quot;is it up?&quot;</strong></p>
+<h2 id="1-the-one-idea-a-name-becomes-an-address-and-an-address-becomes-a-path">1. The one idea: a name becomes an address, and an address becomes a path</h2>
+<p>You need <a href="01-request-path.html">lesson 01</a> (the hops of a request) and <a href="03-kubernetes.html">lesson 03</a> (pods and Services). This lesson zooms in on the hops you cannot see from outside.</p>
+<p>When code calls <code>http://orders.internal.example.com/…</code>, two separate translations happen.</p>
+<ol>
+<li><strong>Discovery: name → address.</strong> Somebody turns the name into an IP. That somebody may be a hosts file, a cluster DNS server, a cloud's private DNS zone, a cached value in the runtime, or nobody at all, if the code holds a raw IP.</li>
+<li><strong>Delivery: address → process.</strong> Something turns that IP into a running program. The IP may be a real network card, or it may be a fiction that a load balancer or the kernel rewrites on the way.</li>
+</ol>
+<p>The two fail differently, and confusing them wastes hours. A discovery failure sends you confidently to the wrong place. A delivery failure means the right place cannot be reached.</p>
+<figure><img src="../images/lesson-04-1.svg" alt="A caller resolves a name through hosts file or DNS, then the packet goes through an internal load balancer and Envoy to a pod" /><figcaption>Top row: discovery. Bottom row: delivery. All addresses are invented.</figcaption></figure>
+<h2 id="2-private-ranges-cidr-and-subnets">2. Private ranges, CIDR and subnets</h2>
+<h3 id="reading-a-cidr">Reading a CIDR</h3>
+<p>Private networks use address ranges that the public internet does not route: <code>10.0.0.0/8</code>, <code>172.16.0.0/12</code>, <code>192.168.0.0/16</code>, and <code>100.64.0.0/10</code> (reserved for carriers, sometimes borrowed for pods). <strong>CIDR</strong> notation describes a range. The number after the slash says how many leading bits are fixed. The rest are free.</p>
+<pre><code class="language-text">size of a /N = 2^(32 − N) addresses
+
+10.0.32.0/20     32 − 20 = 12 free bits → 4,096 addresses
+                 first: 10.0.32.0    last: 10.0.47.255
+ is 10.0.40.10 inside?  40 is between 32 and 47 → yes
+ is 10.0.50.2  inside?  50 is not               → no
+</code></pre>
+<p>A shortcut: for a /20, the third number moves in blocks of 16 (0, 16, 32, 48…). For a /16 it is free. For a /24 only the last number is.</p>
+<p>A <strong>VPC</strong> (Google's and Amazon's name) or <strong>VNet</strong> (Azure's) is your private network in a cloud. You give it a large range and divide it into <strong>subnets</strong>. The provider keeps four or five addresses in each subnet for itself.</p>
+<h3 id="what-a-typical-map-looks-like">What a typical map looks like</h3>
+<p>Every team should keep a table like this one. It belongs to an imaginary shop.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Range</th>
+<th>What lives there</th>
+<th>Who can reach it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>10.0.0.0/16</code></td>
+<td>The whole VPC</td>
+<td>Anything in the VPC, subject to firewalls</td>
+</tr>
+<tr>
+<td><code>10.0.32.0/20</code></td>
+<td>… its main subnet: cluster nodes, VMs, internal load balancers</td>
+<td>Anything in the VPC</td>
+</tr>
+<tr>
+<td><code>10.8.0.0/16</code></td>
+<td>A separate payments network, peered with the main one</td>
+<td>Filtered by firewall rules</td>
+</tr>
+<tr>
+<td><code>10.96.0.0/16</code></td>
+<td>The cluster's Service (ClusterIP) range</td>
+<td>Only inside the cluster</td>
+</tr>
+<tr>
+<td><code>10.244.0.0/16</code></td>
+<td>The cluster's pods (overlay)</td>
+<td>Only inside the cluster</td>
+</tr>
+</tbody>
+</table></div>
+<p>With it, the first two numbers of an IP already tell you a lot. A <code>10.96.x</code> in a config file used by a VM can never work. A <code>10.244.x</code> in any config file is a mistake, because it names one temporary pod.</p>
+<blockquote class="trap">
+<p><strong>Trap: choose ranges as if everything will be joined one day</strong></p>
+<p>Two networks can only be connected directly (by peering or VPN) if their ranges do not overlap. That looks irrelevant until a merger or a migration, when two networks must run side by side. Keep a register of allocated ranges, and never reuse the same default range everywhere.</p>
+</blockquote>
+<h3 id="how-far-is-far">How far is far?</h3>
+<p>Joining two networks makes addresses reachable. It does not make them close. Within one data-centre zone a database round trip might be 0.5 ms; across a VPN to another region, 10 ms. One query will not show the difference. A request that makes 100 queries one after another goes from 50 ms to a full second. (Illustrative numbers, real arithmetic.) Keep chatty pairs, such as a service and its database, on the same side.</p>
+<h2 id="3-three-kinds-of-ip-in-a-cluster">3. Three kinds of IP in a cluster</h2>
+<p>A Kubernetes cluster has three families of address, and they look alike in a log.</p>
+<pre><code class="language-console"><span class="gp">$ </span>kubectl<span class="w"> </span>-n<span class="w"> </span>shop<span class="w"> </span>get<span class="w"> </span>svc<span class="w"> </span>orders
+<span class="go">NAME     TYPE           CLUSTER-IP    EXTERNAL-IP   PORT(S)</span>
+<span class="go">orders   LoadBalancer   10.96.18.7    10.0.40.10    80:31080/TCP</span>
+
+<span class="gp">$ </span>kubectl<span class="w"> </span>-n<span class="w"> </span>shop<span class="w"> </span>get<span class="w"> </span>endpointslices<span class="w"> </span>-l<span class="w"> </span>kubernetes.io/service-name<span class="o">=</span>orders
+<span class="go">NAME           ADDRESSTYPE   PORTS   ENDPOINTS</span>
+<span class="go">orders-k4x2p   IPv4          8080    10.244.3.12,10.244.5.40,10.244.9.8</span>
+</code></pre>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>Pod IP</th>
+<th>ClusterIP</th>
+<th>Load balancer IP</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Example</td>
+<td><code>10.244.3.12</code></td>
+<td><code>10.96.18.7</code></td>
+<td><code>10.0.40.10</code></td>
+</tr>
+<tr>
+<td>Lives as long as</td>
+<td>The pod</td>
+<td>The Service</td>
+<td>The Service (or longer, if reserved)</td>
+</tr>
+<tr>
+<td>Is it a real interface?</td>
+<td>Yes, inside the pod</td>
+<td><strong>No.</strong> No machine owns it</td>
+<td>In the cloud's load balancer</td>
+</tr>
+<tr>
+<td>Reachable from a VM?</td>
+<td>Not with an overlay</td>
+<td>No</td>
+<td><strong>Yes</strong></td>
+</tr>
+<tr>
+<td>Put it in config?</td>
+<td>Never</td>
+<td>Use the name</td>
+<td>Use a DNS name that points at it</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="the-clusterip-is-a-rewrite-rule">The ClusterIP is a rewrite rule</h3>
+<p>This surprises people: nothing listens on a ClusterIP. When a pod opens a connection to <code>10.96.18.7:80</code>, a rule on the pod's <em>own node</em> rewrites the destination to one of the ready pod IPs, on port 8080. The classic program that installs those rules is <strong>kube-proxy</strong>. Some clusters use an eBPF data plane such as <strong>Cilium</strong>, which does the same job inside the kernel.</p>
+<p>Two things follow. Pinging a ClusterIP is usually a meaningless test, because the rules cover only the Service's ports. And the balancing decision is made <strong>once per connection</strong>. A client that keeps one connection open for hours sends everything to one pod, however many pods there are. This is a frequent reason why scaling out &quot;does nothing&quot; for gRPC or pooled HTTP clients.</p>
+<p>Outside the cluster no machine has the rule, so a ClusterIP is simply an address that goes nowhere.</p>
+<h3 id="pods-often-use-an-overlay">Pods often use an overlay</h3>
+<p>In an <strong>overlay</strong> network, pods get addresses that the surrounding VPC does not know about. Packets between nodes are wrapped in a way that hides pod addresses, and traffic leaving the cluster is rewritten to the node's IP (source NAT). The benefit is that thousands of pods do not eat the VPC's address space. The cost is that a database's connection log shows a <em>node</em> IP, which does not identify the pod. Other clusters give pods real VPC addresses instead. Know which kind you have: it decides whether a firewall rule can name pods at all.</p>
+<blockquote class="trap">
+<p><strong>Trap: documents disagree, the cluster does not</strong></p>
+<p>Suppose a wiki page says the pod range is <code>10.244.0.0/17</code>, but the cluster was built with <code>/16</code>. A firewall rule written from the wiki admits half the pods. Failures appear random, because they depend on which address a pod happens to receive. Take ranges from the running cluster or from the code that built it.</p>
+</blockquote>
+<h2 id="4-cluster-dns-coredns-search-domains-and-ndots">4. Cluster DNS: CoreDNS, search domains and ndots</h2>
+<p>Every pod is given a resolver address and a list of suffixes, in its <code>/etc/resolv.conf</code>:</p>
+<pre><code class="language-text">nameserver 10.96.0.10
+search shop.svc.cluster.local svc.cluster.local cluster.local
+options ndots:5
+</code></pre>
+<p>The server is usually <strong>CoreDNS</strong>, itself a set of pods behind a Service. The full name of a Service is <code>&lt;service&gt;.&lt;namespace&gt;.svc.cluster.local</code>. You rarely type it, because the <strong>search list</strong> lets you shorten it to <code>orders</code> or <code>orders.shop</code>. The rule <code>ndots:5</code> (the Kubernetes default) means: <em>if the name has fewer than 5 dots, try it with each suffix first, and only then as written.</em></p>
+<p>So when a pod in namespace <code>shop</code> looks up <code>api.example.com</code>, which has two dots, it asks:</p>
+<pre><code class="language-text">api.example.com.shop.svc.cluster.local.   NXDOMAIN
+api.example.com.svc.cluster.local.        NXDOMAIN
+api.example.com.cluster.local.            NXDOMAIN
+api.example.com.                          203.0.113.30
+</code></pre>
+<blockquote class="rule">
+<p><strong>Rule: the trailing dot</strong></p>
+<p>A name ending in a dot (<code>api.example.com.</code>) is <strong>absolute</strong>: try exactly this, no suffixes. For busy external hosts that is a cheap optimisation, though a few HTTP and TLS clients mishandle the dot, so test it. For internal short names it breaks the suffix trick: <code>orders.</code> finds nothing. Note that <code>dig</code> ignores the search list unless you add <code>+search</code>.</p>
+</blockquote>
+<h3 id="when-dns-is-the-outage">When DNS is the outage</h3>
+<p>Multiply it out. One external lookup becomes four questions, each asked for both IPv4 and IPv6: <strong>eight queries, six of them useless</strong>. Add a longer search list and it is worse. If every node in a large cluster sends all that to a few CoreDNS pods across the network, DNS becomes the bottleneck, and lookups that should take a millisecond take hundreds. The symptom is strange: every service gets slow or times out at once, and none of them shows an error of its own.</p>
+<p>Three remedies, in order of reach:</p>
+<ul>
+<li><strong>A per-node cache</strong> (the <code>NodeLocal DNSCache</code> add-on): pods ask a cache on their own node.</li>
+<li><strong>Connection reuse</strong> in applications: one lookup serves many requests.</li>
+<li><strong>Fewer wasted questions</strong>: fully qualified names for busy external hosts, or a lower <code>ndots</code> in the pod's <code>dnsConfig</code>.</li>
+</ul>
+<h3 id="split-horizon-the-same-name-different-answers">Split-horizon: the same name, different answers</h3>
+<p>A DNS server can answer particular names itself, and differently from other servers. With CoreDNS:</p>
+<pre><code class="language-text">internal.example.com:53 {
+    hosts {
+        10.0.40.10  orders.internal.example.com
+        fallthrough
+    }
+    forward . 10.0.0.2
+    cache 30
+}
+</code></pre>
+<p>Pods now get <code>10.0.40.10</code> for <code>orders</code>, while machines that use a different DNS server may get something else. It is a useful way to move one service at a time. It is also why &quot;it works on my machine&quot; is a real answer inside a network. The address is a function of the name <strong>and the asker</strong>.</p>
+<h2 id="5-internal-load-balancers">5. Internal load balancers</h2>
+<p>An <strong>internal load balancer</strong> (ILB) gives a service a stable private IP that machines outside the cluster can use. In Kubernetes you get one by creating a <code>LoadBalancer</code> Service with a cloud-specific annotation:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Provider</th>
+<th>Annotation that makes it internal</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GKE</td>
+<td><code>networking.gke.io/load-balancer-type: &quot;Internal&quot;</code></td>
+</tr>
+<tr>
+<td>AKS</td>
+<td><code>service.beta.kubernetes.io/azure-load-balancer-internal: &quot;true&quot;</code></td>
+</tr>
+<tr>
+<td>EKS (AWS Load Balancer Controller)</td>
+<td><code>service.beta.kubernetes.io/aws-load-balancer-scheme: &quot;internal&quot;</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>Three lessons. Without the right annotation you may get a <strong>public</strong> address, and a misspelt annotation is silently ignored. The IP can change if the Service is recreated, unless you reserve it. And most balancers have an <strong>idle timeout</strong> that forgets quiet connections, typically after a few minutes. If a client keeps a pooled connection silent for longer than that, the next request fails with a reset or hangs.</p>
+<p>The rule for timeouts: one of the two <em>ends</em> should close an idle connection before anything in the middle does, because an end closes politely and a middlebox just forgets. So set: client pool idle time &lt; server keep-alive &lt; balancer idle timeout.</p>
+<h3 id="layer-4-or-layer-7">Layer 4 or layer 7</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>Layer 4 (TCP)</th>
+<th>Layer 7 (HTTP)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sees</td>
+<td>IPs and ports</td>
+<td>Host, path, headers</td>
+</tr>
+<tr>
+<td>Can route <code>/checkout</code> elsewhere</td>
+<td>No</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>Can retry, rewrite, add headers</td>
+<td>No</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>Balances per</td>
+<td>Connection</td>
+<td>Request</td>
+</tr>
+<tr>
+<td>Client IP</td>
+<td>Preserved, or lost to NAT, depending on settings</td>
+<td>In the <code>X-Forwarded-For</code> header</td>
+</tr>
+<tr>
+<td>Returns HTTP errors itself</td>
+<td>No: you see a reset or timeout</td>
+<td>Yes: 502, 503, 504</td>
+</tr>
+</tbody>
+</table></div>
+<p>A typical design uses both: a simple L4 balancer in front of L7 proxies.</p>
+<h2 id="6-ingress-gateway-api-and-envoy">6. Ingress, Gateway API and Envoy</h2>
+<p>A Service routes by IP and port. To route by hostname and path you need an L7 proxy and a way to configure it. Kubernetes has had two:</p>
+<ul>
+<li><strong>Ingress</strong>: one object with hosts and paths. Simple, but anything beyond that (timeouts, rewrites, header rules) goes into vendor-specific annotations, so manifests are not portable.</li>
+<li><strong>Gateway API</strong>: the newer design. It splits the job by role. A <code>GatewayClass</code> says which implementation. A <code>Gateway</code> says &quot;listen on port 80 at this address&quot; and is owned by a platform team. An <code>HTTPRoute</code> says &quot;this host and path go to that Service&quot;, and can be owned by an application team.</li>
+</ul>
+<h3 id="envoys-four-words">Envoy's four words</h3>
+<p><strong>Envoy</strong> is a widely used L7 proxy behind many gateways and service meshes. Learn four nouns and its logs become readable.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Envoy term</th>
+<th>Meaning</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Listener</strong></td>
+<td>A port Envoy accepts connections on</td>
+<td>HTTP on port 80</td>
+</tr>
+<tr>
+<td><strong>Route</strong></td>
+<td>Rule: if host and path match, use this cluster</td>
+<td>Host <code>shop.internal.example.com</code>, prefix <code>/orders</code>, timeout 30 s</td>
+</tr>
+<tr>
+<td><strong>Cluster</strong></td>
+<td>A named group of backends (nothing to do with Kubernetes clusters)</td>
+<td>The <code>orders</code> Service</td>
+</tr>
+<tr>
+<td><strong>Endpoint</strong></td>
+<td>One backend address</td>
+<td>A pod IP</td>
+</tr>
+</tbody>
+</table></div>
+<p>A route written for the Gateway API:</p>
+<pre><code class="language-yaml"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gateway.networking.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">HTTPRoute</span>
+<span class="nt">metadata</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> name</span><span class="p">:</span><span class="w"> </span><span class="nv">shop</span><span class="p p-Indicator">,</span><span class="nt"> namespace</span><span class="p">:</span><span class="w"> </span><span class="nv">shop</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">parentRefs</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[{</span><span class="nt"> name</span><span class="p">:</span><span class="w"> </span><span class="nv">internal-gateway</span><span class="w"> </span><span class="p p-Indicator">}]</span>
+<span class="w">  </span><span class="nt">hostnames</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">shop.internal.example.com</span><span class="p p-Indicator">]</span>
+<span class="w">  </span><span class="nt">rules</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">matches</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[{</span><span class="nt"> path</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> type</span><span class="p">:</span><span class="w"> </span><span class="nv">PathPrefix</span><span class="p p-Indicator">,</span><span class="nt"> value</span><span class="p">:</span><span class="w"> </span><span class="nv">/reports</span><span class="w"> </span><span class="p p-Indicator">}</span><span class="w"> </span><span class="p p-Indicator">}]</span>
+<span class="w">      </span><span class="nt">filters</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">URLRewrite</span>
+<span class="w">          </span><span class="nt">urlRewrite</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> type</span><span class="p">:</span><span class="w"> </span><span class="nv">ReplacePrefixMatch</span><span class="p p-Indicator">,</span><span class="nt"> replacePrefixMatch</span><span class="p">:</span><span class="w"> </span><span class="nv">/</span><span class="w"> </span><span class="p p-Indicator">}</span><span class="w">   </span><span class="c1"># /reports/x reaches the app as /x</span>
+<span class="w">      </span><span class="nt">backendRefs</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[{</span><span class="nt"> name</span><span class="p">:</span><span class="w"> </span><span class="nv">reports</span><span class="p p-Indicator">,</span><span class="nt"> port</span><span class="p">:</span><span class="w"> </span><span class="nv">80</span><span class="w"> </span><span class="p p-Indicator">}]</span>
+<span class="w">      </span><span class="nt">timeouts</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> request</span><span class="p">:</span><span class="w"> </span><span class="nv">300s</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">matches</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[{</span><span class="nt"> path</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> type</span><span class="p">:</span><span class="w"> </span><span class="nv">PathPrefix</span><span class="p p-Indicator">,</span><span class="nt"> value</span><span class="p">:</span><span class="w"> </span><span class="nv">/</span><span class="w"> </span><span class="p p-Indicator">}</span><span class="w"> </span><span class="p p-Indicator">}]</span>
+<span class="w">      </span><span class="nt">backendRefs</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[{</span><span class="nt"> name</span><span class="p">:</span><span class="w"> </span><span class="nv">shop-api</span><span class="p p-Indicator">,</span><span class="nt"> port</span><span class="p">:</span><span class="w"> </span><span class="nv">80</span><span class="w"> </span><span class="p p-Indicator">}]</span>
+<span class="w">      </span><span class="nt">timeouts</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> request</span><span class="p">:</span><span class="w"> </span><span class="nv">30s</span><span class="w"> </span><span class="p p-Indicator">}</span>
+</code></pre>
+<p>One hostname, two applications, two timeouts. If a call fails at exactly 30 s with a 504, this file is the reason. The most specific match wins, regardless of the order in the file.</p>
+<h3 id="small-settings-that-break-callers">Small settings that break callers</h3>
+<p>Every proxy treats requests a little differently. Replace one with another and the differences become bugs. Compare these before you switch:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Behaviour</th>
+<th>Why proxies differ</th>
+<th>Who gets hurt</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Header names containing <code>_</code></td>
+<td>Some reject or drop them</td>
+<td>Callers sending <code>X_Api_Key</code></td>
+</tr>
+<tr>
+<td><code>//</code> in a path</td>
+<td>Some merge it into <code>/</code></td>
+<td>Apps or signatures that depend on the exact path</td>
+</tr>
+<tr>
+<td>HTTP/1.0 requests</td>
+<td>Some refuse them</td>
+<td>Old clients, and nginx's <code>proxy_pass</code> with old defaults</td>
+</tr>
+<tr>
+<td>Request timeout</td>
+<td>From 15 s (Envoy's route default) to unlimited</td>
+<td>Any slow endpoint</td>
+</tr>
+<tr>
+<td>Maximum body or header size</td>
+<td>Varies widely</td>
+<td>File uploads, large cookies</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote class="trap">
+<p><strong>Trap: read the manifest, not the prose about it</strong></p>
+<p>A document may say a setting is off while the manifest turns it on, because someone changed the code and not the page. The running config is the only authority.</p>
+</blockquote>
+<h3 id="access-logs-and-x-forwarded-for">Access logs and X-Forwarded-For</h3>
+<p>Envoy logs each request with <strong>response flags</strong>, and those flags answer &quot;who failed?&quot;: <code>UH</code> no healthy upstream, <code>UF</code> upstream connection failed, <code>UT</code> upstream timed out, <code>NR</code> no route matched, <code>DC</code> the client disconnected.</p>
+<p><code>X-Forwarded-For</code> is the chain of client IPs: each proxy appends the address it saw. It is excellent for finding a mystery caller (&quot;which machine is still using the old endpoint?&quot;). But any client can <em>send</em> this header, so trust only the part your own proxies added. And access logs are often kept only briefly, so look quickly.</p>
+<h2 id="7-the-name-on-this-machine-hosts-files-and-runtime-caches">7. The name on this machine: hosts files and runtime caches</h2>
+<p>Before any DNS server is asked, the operating system has a say. On Linux, <code>/etc/nsswitch.conf</code> usually contains <code>hosts: files dns</code>. <code>files</code> means <code>/etc/hosts</code>, and it comes first. One forgotten line there beats every DNS change you will ever make on that name.</p>
+<p>Runtimes may add another layer. The JVM caches successful lookups: 30 seconds by default in OpenJDK, or <em>forever</em> under the old security manager, and failures for 10 seconds. The setting is <code>networkaddress.cache.ttl</code>.</p>
+<p>The bigger issue is above the runtime: <strong>connection pools do not look names up again</strong>. A pool that resolved a name at 9 a.m. can keep its open sockets all day, whatever DNS says now. DNS changes affect <em>new</em> connections.</p>
+<blockquote class="rule">
+<p><strong>Rule: a DNS cutover has three clocks</strong></p>
+<p>The record's TTL, the runtime's cache, and the lifetime of open connections. Only the first is in your DNS console. Plan for the third: either restart clients, set a maximum connection lifetime, or close connections from the server side.</p>
+</blockquote>
+<h2 id="8-firewalls-and-security-groups">8. Firewalls and security groups</h2>
+<p>A cloud firewall is a list of rules: source, destination, port, allow or deny. Azure calls it a Network Security Group, AWS a security group, Google a VPC firewall rule. The details differ, but these properties explain most surprises:</p>
+<ul>
+<li><strong>Stateful.</strong> If a connection is allowed out, the replies are allowed back automatically. (AWS network ACLs are the notable exception.)</li>
+<li><strong>Rule order matters, in some of them.</strong> Azure and Google evaluate by priority, and the first match wins, so a correct rule at the wrong priority does nothing. AWS security groups have only &quot;allow&quot; rules, and any match is enough.</li>
+<li><strong>They usually drop silently.</strong> A blocked packet gives a <em>timeout</em>, not a refusal.</li>
+<li><strong>They see addresses after translation.</strong> With overlay pods, the source is often the node, so a rule naming pod IPs may never match.</li>
+</ul>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>What you observe</th>
+<th>What it tells you</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>NXDOMAIN</code></td>
+<td>Discovery: this resolver does not know the name</td>
+</tr>
+<tr>
+<td>Connection <strong>refused</strong>, fast</td>
+<td>You reached the machine; nothing listens on that port (or a firewall actively rejects)</td>
+</tr>
+<tr>
+<td>Connection <strong>timeout</strong></td>
+<td>Dropped: firewall, no route, or the address belongs to nobody</td>
+</tr>
+<tr>
+<td>Connection <strong>reset</strong> mid-use</td>
+<td>Something closed it: idle timeout, a restart, a crash</td>
+</tr>
+<tr>
+<td>HTTP 503 with a proxy's error text</td>
+<td>Delivery reached a proxy, and the proxy has no backend</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="9-where-it-bites">9. Where it bites</h2>
+<p>All four examples are set in an invented shop.</p>
+<h3 id="worked-example-a-one-name-three-meanings">Worked example A: one name, three meanings</h3>
+<p><strong>Symptom:</strong> some gift-wrap requests fail with <code>503</code> from <code>warehouse.internal.example.com</code>. The same call tested from a pod returns 200.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Who asked</th>
+<th>Where the answer came from</th>
+<th>Address</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A pod</td>
+<td>CoreDNS</td>
+<td><code>10.0.40.10</code></td>
+<td>200</td>
+</tr>
+<tr>
+<td>A machine in the old data centre</td>
+<td>The old DNS server</td>
+<td><code>192.0.2.28</code></td>
+<td>503: a balancer with no backends</td>
+</tr>
+<tr>
+<td>A VM copied from the old data centre</td>
+<td>A line in its <code>/etc/hosts</code></td>
+<td><code>192.0.2.28</code></td>
+<td>503</td>
+</tr>
+</tbody>
+</table></div>
+<p>Requests are handled by whichever worker is free, and one worker is the VM. So the failure is intermittent by <em>machine</em>, not by time. No amount of testing from a pod can reproduce it. Group failures by hostname first; the pattern is then obvious.</p>
+<h3 id="worked-example-b-the-address-compiled-into-the-code">Worked example B: the address compiled into the code</h3>
+<p><strong>Symptom:</strong> after a move, one feature still calls <code>http://192.0.2.10</code>, a raw IP in a constant. A raw IP skips discovery completely, so none of the DNS machinery in this lesson can redirect it.</p>
+<p>The fix is to use a name and supply it through configuration (<a href="05-config-secrets.html">lesson 05</a>). For callers that cannot be fixed in time, Kubernetes has a slightly alarming workaround: a Service with <code>externalIPs: [192.0.2.10]</code>. Every node then intercepts pod traffic for that dead address and delivers it to the new pods. Use it only as a bridge. It hides the problem, it is a known way to hijack traffic (many clusters block it), and it must be removed before the address is reused.</p>
+<h3 id="worked-example-c-fixing-the-address-reveals-the-next-problem">Worked example C: fixing the address reveals the next problem</h3>
+<p><strong>Symptom:</strong> currency rates stop updating, and every price save gets about 5 seconds slower.</p>
+<p><strong>Layer 1.</strong> The rates URL points at a dead address. Each call waits for a connect timeout.</p>
+<p><strong>Layer 2.</strong> With the address corrected, calls are fast and return <code>401</code>: nobody ever supplied the API key in this environment.</p>
+<p>Two independent faults, stacked. The timeout hid the second one completely. After fixing a network problem, <strong>test the operation, not the connection</strong>.</p>
+<blockquote class="outage">
+<p><strong>Outage pattern: a slow failure is worse than a fast one</strong></p>
+<p>A dead address costs you its timeout on <em>every</em> call. If the thread that waits is a request thread, a few seconds per call can exhaust a pool. Set connect timeouts on internal calls to about a second: within one network, a connection that has not opened in a second is very unlikely to.</p>
+</blockquote>
+<h3 id="worked-example-d-when-the-proof-is-lying">Worked example D: when the proof is lying</h3>
+<p>An engineer tests a gateway from a laptop on the VPN:</p>
+<pre><code class="language-console"><span class="gp">$ </span>nc<span class="w"> </span>-vz<span class="w"> </span><span class="m">10</span>.0.40.10<span class="w"> </span><span class="m">80</span><span class="w">      </span><span class="c1"># succeeded: the real listener</span>
+<span class="gp">$ </span>nc<span class="w"> </span>-vz<span class="w"> </span><span class="m">10</span>.0.40.10<span class="w"> </span><span class="m">9999</span><span class="w">    </span><span class="c1"># succeeded: no such listener exists</span>
+<span class="gp">$ </span>nc<span class="w"> </span>-vz<span class="w"> </span><span class="m">10</span>.0.47.250<span class="w"> </span><span class="m">80</span><span class="w">     </span><span class="c1"># succeeded: nothing lives at this address</span>
+</code></pre>
+<p>Every TCP connection succeeds, even to nothing. The VPN or security client accepts the connection on the laptop itself and only then tries the far end. Another clue is a connect time of 1–2 ms to something that should be 30 ms away. So &quot;the port is open&quot; proves nothing from here. Test with an application-level request, from the place that has the problem.</p>
+<h2 id="10-practice">10. Practice</h2>
+<p><strong>Q1.</strong> A VM's config has <code>DB_HOST=10.96.17.60</code>. A colleague says &quot;that is the address <code>kubectl get svc</code> shows, and it works from my pod&quot;. Why does it time out? (Use the map in section 2.)</p>
+<details><summary>Reasoning</summary>
+<p><code>10.96.0.0/16</code> is the ClusterIP range. It exists only as rewrite rules on cluster nodes, so a pod's traffic is translated and a VM's packet has nowhere to go. Give the Service an internal load balancer, create a DNS name for it, and use that name.</p>
+</details>
+<p><strong>Q2.</strong> You scale a service from 2 pods to 10. CPU on the original two stays at 95%, and the new eight are idle. Callers are three services with HTTP keep-alive pools. Why?</p>
+<details><summary>Reasoning</summary>
+<p>ClusterIP balancing happens when a connection opens. The callers' pools already hold open connections to the first two pods and have no reason to open more. Give connections a maximum lifetime in the client, restart the callers, or put an L7 proxy in between, which balances per request.</p>
+</details>
+<p><strong>Q3.</strong> You change a record from <code>192.0.2.28</code> to <code>10.0.40.10</code>, with TTL 60. An hour later, the old address still gets traffic from two Java services and one VM. Give a likely cause for each.</p>
+<details><summary>Reasoning</summary>
+<p>Java services: connection pools that never closed, or a raw IP in the config. The JVM's own DNS cache would normally have expired after about 30 seconds. VM: a line in <code>/etc/hosts</code>; check with <code>getent hosts NAME</code>. Note that <code>dig</code> on that VM would show the new address and mislead you.</p>
+</details>
+<p><strong>Q4.</strong> Is <code>10.0.45.11</code> in the same subnet as <code>10.0.40.10</code>, given <code>10.0.32.0/20</code>? What about <code>10.0.48.7</code>?</p>
+<details><summary>Reasoning</summary>
+<p>A /20 starting at 32 covers third numbers 32 to 47. So 45 and 40 are both inside: same subnet. 48 is not; it begins the next /20. Same subnet does not mean no firewall, since rules can still apply to each machine.</p>
+</details>
+<h2 id="11-cheat-sheet">11. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Command</th>
+<th>Run it from</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>What does <em>the app</em> resolve?</td>
+<td><code>getent ahosts NAME</code></td>
+<td>The same machine or pod</td>
+</tr>
+<tr>
+<td>What does DNS say?</td>
+<td><code>dig +search NAME</code> (with suffixes) · <code>dig NAME.</code> (exact)</td>
+<td>Anywhere that uses that resolver</td>
+</tr>
+<tr>
+<td>Which resolver and suffixes?</td>
+<td><code>cat /etc/resolv.conf</code></td>
+<td>Inside the pod</td>
+</tr>
+<tr>
+<td>Any local override?</td>
+<td><code>grep NAME /etc/hosts; grep hosts /etc/nsswitch.conf</code></td>
+<td>The VM</td>
+</tr>
+<tr>
+<td>Can TCP get there?</td>
+<td><code>nc -vz -w 3 IP PORT</code></td>
+<td>Not through a VPN or security client</td>
+</tr>
+<tr>
+<td>Which layer answered?</td>
+<td><code>curl -sS -D - -o /dev/null URL</code></td>
+<td>Read <code>server:</code> and the error text</td>
+</tr>
+<tr>
+<td>Is anything behind it?</td>
+<td><code>kubectl get endpointslices</code></td>
+<td>Anywhere with cluster access</td>
+</tr>
+<tr>
+<td>Which route matched?</td>
+<td><code>kubectl get httproute -A</code></td>
+<td>Git, then the cluster</td>
+</tr>
+<tr>
+<td>Is this IP inside that range?</td>
+<td>Third number within the block; /20 = blocks of 16</td>
+<td>Your head</td>
+</tr>
+</tbody>
+</table></div>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>If the IP is in…</th>
+<th>It is probably</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Your VPC or VNet range</td>
+<td>A node, VM or load balancer</td>
+</tr>
+<tr>
+<td>The cluster's Service range</td>
+<td>A ClusterIP. Cluster only</td>
+</tr>
+<tr>
+<td>The cluster's pod range</td>
+<td>A pod. Temporary</td>
+</tr>
+<tr>
+<td><code>127.0.0.0/8</code></td>
+<td>This machine, or this pod, itself</td>
+</tr>
+<tr>
+<td><code>169.254.0.0/16</code></td>
+<td>Link-local: cloud metadata or a node-local cache, not a peer service</td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="03-kubernetes.html"><small>Previous</small>Kubernetes essentials</a><a class="nx" href="05-config-secrets.html"><small>Next</small>Configuration and secrets</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-a-name-becomes-an-address-and-an-address-becomes-a-path">1. The one idea: a name becomes an address, and an address becomes a path</a></li><li><a href="#2-private-ranges-cidr-and-subnets">2. Private ranges, CIDR and subnets</a></li><li><a href="#3-three-kinds-of-ip-in-a-cluster">3. Three kinds of IP in a cluster</a></li><li><a href="#4-cluster-dns-coredns-search-domains-and-ndots">4. Cluster DNS: CoreDNS, search domains and ndots</a></li><li><a href="#5-internal-load-balancers">5. Internal load balancers</a></li><li><a href="#6-ingress-gateway-api-and-envoy">6. Ingress, Gateway API and Envoy</a></li><li><a href="#7-the-name-on-this-machine-hosts-files-and-runtime-caches">7. The name on this machine: hosts files and runtime caches</a></li><li><a href="#8-firewalls-and-security-groups">8. Firewalls and security groups</a></li><li><a href="#9-where-it-bites">9. Where it bites</a></li><li><a href="#10-practice">10. Practice</a></li><li><a href="#11-cheat-sheet">11. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

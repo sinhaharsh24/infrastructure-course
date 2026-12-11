@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 274.0" role="img" aria-label="Cache aside: hit path, miss path, and the write path that must invalidate"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="274.0" fill="#F2F4F6"/>
+<defs><marker id="m8a" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs><defs><marker id="m8b" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-danger"/></marker></defs><text x="0" y="14" class="svg-title svg-accent">CACHE-ASIDE</text>
+<rect x="0" y="84" width="150" height="62" rx="8" class="fill-surface stroke-line"/><text x="10" y="104" class="svg-label svg-ink">application</text><text x="10" y="121" class="svg-label svg-muted">owns the logic</text>
+<rect x="330" y="28" width="200" height="62" rx="8" class="fill-sunken stroke-accent"/><text x="340" y="48" class="svg-label svg-ink">cache</text><text x="340" y="65" class="svg-label svg-muted">key -&gt; value + TTL</text>
+<rect x="330" y="156" width="200" height="62" rx="8" class="fill-surface stroke-line"/><text x="340" y="176" class="svg-label svg-ink">database</text><text x="340" y="193" class="svg-label svg-muted">source of truth</text>
+<path d="M150 98 L324 60" class="stroke-muted" marker-end="url(#m8a)"/>
+<text x="186" y="62" class="svg-label svg-muted">1 · GET</text>
+<path d="M150 124 L324 178" class="stroke-muted" marker-end="url(#m8a)"/>
+<text x="176" y="172" class="svg-label svg-muted">2 · on miss: read</text>
+<path d="M324 80 L154 112" class="stroke-muted" marker-end="url(#m8a)"/>
+<text x="212" y="116" class="svg-label svg-muted">3 · SET with TTL</text>
+<path d="M150 138 C 200 240, 260 236, 324 204" class="stroke-muted" marker-end="url(#m8a)"/>
+<text x="150" y="236" class="svg-label svg-muted">write: 4 · UPDATE, then 5 · DEL key</text>
+<text x="570" y="46" class="svg-label svg-ink">goes wrong when:</text>
+<text x="570" y="66" class="svg-label svg-muted">key evicted or expired -&gt; slow, not wrong</text>
+<text x="570" y="84" class="svg-label svg-danger">step 5 skipped -&gt; wrong until TTL</text>
+<text x="570" y="104" class="svg-label svg-danger">cache empty for everyone -&gt; stampede</text>
+<text x="570" y="172" class="svg-label svg-ink">goes wrong when:</text>
+<text x="570" y="192" class="svg-label svg-danger">sized for misses only, then gets 100%</text>
+      </svg>

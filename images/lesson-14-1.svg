@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 259.0" role="img" aria-label="A slow dependency fills the threads of each caller in turn; four controls sit at each hop: timeout, bulkhead, breaker and fallback"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="259.0" fill="#F2F4F6"/>
+        <defs><marker id="l14a" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="14" class="svg-title svg-accent">HOW SLOWNESS TRAVELS BACKWARDS</text>
+        <rect x="0" y="30" width="180" height="76" rx="9" class="fill-surface stroke-line"/>
+        <text x="12" y="52" class="svg-label svg-ink">app / browser</text><text x="12" y="72" class="svg-label svg-muted">user waits, taps again</text><text x="12" y="92" class="svg-label svg-danger">← load doubles</text>
+        <path d="M180 68 L236 68" class="stroke-muted" marker-end="url(#l14a)"/>
+        <rect x="240" y="30" width="180" height="76" rx="9" class="fill-surface stroke-line"/>
+        <text x="252" y="52" class="svg-label svg-ink">service A</text><text x="252" y="72" class="svg-label svg-warn">threads waiting on B</text><text x="252" y="92" class="svg-label svg-danger">← then A is slow</text>
+        <path d="M420 68 L476 68" class="stroke-muted" marker-end="url(#l14a)"/>
+        <rect x="480" y="30" width="180" height="76" rx="9" class="fill-surface stroke-line"/>
+        <text x="492" y="52" class="svg-label svg-ink">service B</text><text x="492" y="72" class="svg-label svg-warn">threads waiting on C</text><text x="492" y="92" class="svg-label svg-danger">← then B is slow</text>
+        <path d="M660 68 L716 68" class="stroke-muted" marker-end="url(#l14a)"/>
+        <rect x="720" y="30" width="170" height="76" rx="9" class="fill-sunken stroke-accent"/>
+        <text x="732" y="52" class="svg-label svg-ink">C (database, API)</text><text x="732" y="72" class="svg-label svg-danger">answers in 5 s</text><text x="732" y="92" class="svg-label svg-muted">not 50 ms</text>
+        <text x="0" y="142" class="svg-title svg-accent">WHAT EACH CALLER CAN DO ABOUT IT</text>
+        <rect x="0" y="154" width="210" height="70" rx="9" class="fill-sunken stroke-line"/><text x="12" y="176" class="svg-label svg-ink">timeout</text><text x="12" y="194" class="svg-label svg-muted">how long will I wait?</text><text x="12" y="212" class="svg-label svg-muted">bounds time</text>
+        <rect x="226" y="154" width="210" height="70" rx="9" class="fill-sunken stroke-line"/><text x="238" y="176" class="svg-label svg-ink">bulkhead / pool limit</text><text x="238" y="194" class="svg-label svg-muted">how many may wait?</text><text x="238" y="212" class="svg-label svg-muted">bounds space</text>
+        <rect x="452" y="154" width="210" height="70" rx="9" class="fill-sunken stroke-line"/><text x="464" y="176" class="svg-label svg-ink">retry / breaker</text><text x="464" y="194" class="svg-label svg-muted">try again, or stop trying?</text><text x="464" y="212" class="svg-label svg-muted">bounds load</text>
+        <rect x="678" y="154" width="212" height="70" rx="9" class="fill-sunken stroke-line"/><text x="690" y="176" class="svg-label svg-ink">fallback</text><text x="690" y="194" class="svg-label svg-muted">what do I say instead?</text><text x="690" y="212" class="svg-label svg-muted">bounds damage</text>
+      </svg>

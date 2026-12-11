@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 324.0" role="img" aria-label="Control plane with API server, etcd, scheduler and controllers; each node runs a kubelet, a network data plane and pods"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="324.0" fill="#F2F4F6"/><defs><marker id="ar031" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+<text x="0" y="14" class="svg-title svg-accent">CONTROL PLANE</text>
+<rect x="0" y="28" width="160" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="10" y="48" class="svg-label svg-ink">you / CI / Argo CD</text>
+<text x="10" y="64" class="svg-label svg-muted">submit YAML</text>
+<path d="M160 59 L196 59" class="stroke-muted" marker-end="url(#ar031)"/>
+<rect x="200" y="28" width="180" height="62" rx="9" class="fill-sunken stroke-accent"/>
+<text x="210" y="48" class="svg-label svg-ink">API server</text>
+<text x="210" y="64" class="svg-label svg-muted">auth, validate, store</text>
+<path d="M380 59 L416 59" class="stroke-muted" marker-end="url(#ar031)"/>
+<rect x="420" y="28" width="130" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="430" y="48" class="svg-label svg-ink">etcd</text>
+<text x="430" y="64" class="svg-label svg-muted">the only DB</text>
+<rect x="570" y="28" width="150" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="580" y="48" class="svg-label svg-ink">scheduler</text>
+<text x="580" y="64" class="svg-label svg-muted">picks a node</text>
+<rect x="740" y="28" width="150" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="750" y="48" class="svg-label svg-ink">controllers</text>
+<text x="750" y="64" class="svg-label svg-muted">reconcile loops</text>
+<text x="570" y="112" class="svg-label svg-muted">both watch the API server for changes</text>
+<path d="M290 90 L290 146" class="stroke-muted" marker-end="url(#ar031)"/>
+<text x="300" y="124" class="svg-label svg-muted">kubelets watch for &quot;my&quot; pods</text>
+<text x="0" y="168" class="svg-title svg-accent">NODES</text>
+<rect x="0" y="180" width="430" height="100" rx="9" class="fill-sunken stroke-line"/>
+<text x="10" y="200" class="svg-label svg-ink">node A</text>
+<rect x="14" y="206" width="120" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="24" y="226" class="svg-label svg-ink">kubelet</text>
+<text x="24" y="242" class="svg-label svg-muted">starts, probes</text>
+<rect x="146" y="206" width="130" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="156" y="226" class="svg-label svg-ink">proxy / CNI</text>
+<text x="156" y="242" class="svg-label svg-muted">pod networking</text>
+<rect x="288" y="206" width="128" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="298" y="226" class="svg-label svg-ink">pods</text>
+<text x="298" y="242" class="svg-label svg-muted">your containers</text>
+<rect x="460" y="180" width="430" height="100" rx="9" class="fill-sunken stroke-line"/>
+<text x="470" y="200" class="svg-label svg-ink">node B</text>
+<rect x="474" y="206" width="120" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="484" y="226" class="svg-label svg-ink">kubelet</text>
+<text x="484" y="242" class="svg-label svg-muted">starts, probes</text>
+<rect x="606" y="206" width="130" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="616" y="226" class="svg-label svg-ink">proxy / CNI</text>
+<text x="616" y="242" class="svg-label svg-muted">pod networking</text>
+<rect x="748" y="206" width="128" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="758" y="226" class="svg-label svg-ink">pods</text>
+<text x="758" y="242" class="svg-label svg-muted">your containers</text>
+</svg>

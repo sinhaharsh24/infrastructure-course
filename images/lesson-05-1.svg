@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 314.0" role="img" aria-label="Configuration layers: code default is overridden by property file, then environment variable, then runtime override, producing one effective value"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="314.0" fill="#F2F4F6"/>
+        <defs><marker id="mk051" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="16" class="svg-title svg-accent">FOUR LAYERS, ONE WINNER</text>
+        <rect x="0" y="36" width="290" height="50" rx="9" class="fill-surface"/><rect x="0" y="36" width="290" height="50" rx="9" class="stroke-line"/>
+        <text x="10" y="58" class="svg-label svg-ink">1 · code default</text>
+        <text x="10" y="75" class="svg-label svg-muted">written by a developer, years ago</text>
+        <rect x="0" y="94" width="290" height="50" rx="9" class="fill-surface"/><rect x="0" y="94" width="290" height="50" rx="9" class="stroke-line"/>
+        <text x="10" y="116" class="svg-label svg-ink">2 · property file</text>
+        <text x="10" y="133" class="svg-label svg-muted">shipped in the image or mounted</text>
+        <rect x="0" y="152" width="290" height="50" rx="9" class="fill-surface"/><rect x="0" y="152" width="290" height="50" rx="9" class="stroke-line"/>
+        <text x="10" y="174" class="svg-label svg-ink">3 · environment variable</text>
+        <text x="10" y="191" class="svg-label svg-muted">set by the deployment manifest</text>
+        <rect x="0" y="210" width="290" height="50" rx="9" class="fill-surface"/><rect x="0" y="210" width="290" height="50" rx="9" class="stroke-line"/>
+        <text x="10" y="232" class="svg-label svg-ink">4 · runtime override</text>
+        <text x="10" y="249" class="svg-label svg-muted">a row in a config database</text>
+        <path d="M290 61 L400 130" class="stroke-muted" marker-end="url(#mk051)"/>
+        <path d="M290 119 L400 140" class="stroke-muted" marker-end="url(#mk051)"/>
+        <path d="M290 177 L400 155" class="stroke-muted" marker-end="url(#mk051)"/>
+        <path d="M290 235 L400 165" class="stroke-muted" marker-end="url(#mk051)"/>
+        <rect x="404" y="108" width="200" height="80" rx="9" class="fill-sunken"/><rect x="404" y="108" width="200" height="80" rx="9" class="stroke-accent"/>
+        <text x="414" y="130" class="svg-label svg-ink">precedence rule</text>
+        <text x="414" y="147" class="svg-label svg-muted">code you must read</text>
+        <text x="414" y="164" class="svg-label svg-accent">last one set wins</text>
+        <path d="M604 148 L686 148" class="stroke-muted" marker-end="url(#mk051)"/>
+        <rect x="690" y="108" width="200" height="80" rx="9" class="fill-sunken"/><rect x="690" y="108" width="200" height="80" rx="9" class="stroke-accent"/>
+        <text x="700" y="130" class="svg-label svg-ink">effective value</text>
+        <text x="700" y="147" class="svg-label svg-muted">the only one that matters</text>
+        <text x="700" y="164" class="svg-label svg-warn">rarely logged</text>
+        <text x="300" y="280" class="svg-label svg-warn">weakest at the top, strongest at the bottom: an unset layer silently falls upwards</text>
+      </svg>

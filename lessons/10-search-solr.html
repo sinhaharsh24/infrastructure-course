@@ -1,0 +1,475 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Search engines (Solr) · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html" aria-current=page><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 10 of 16 · about 20 min</p><h1 id="search-engines-solr">Search engines (Solr)</h1>
+<p>A search engine is a second copy of your data, turned inside out: instead of &quot;row → words&quot; it stores &quot;word → rows&quot;. That inversion is why it can match text across tens of millions of documents in milliseconds, and the copying is why it is always slightly out of date. The habit to take away: <strong>when search shows the wrong thing, do not debug the query first. Find the last stage of the copying pipeline that has the right value.</strong></p>
+<p>All the examples use an invented online shop with a <code>products</code> collection. Names and numbers are illustrative.</p>
+<h2 id="1-the-one-idea-search-is-a-derived-inverted-copy">1. The one idea: search is a derived, inverted copy</h2>
+<p>You know SQL and have used a database index. Nothing about search engines is assumed.</p>
+<p>A B-tree index on <code>name</code> helps with <code>name = 'Blue Mug'</code> and <code>name LIKE 'Blue%'</code>, because both know how the value <em>starts</em>. It cannot help with <code>LIKE '%coffee%'</code>, so the database reads every row. It also has no opinion about which of 4,000 matches is <em>best</em>.</p>
+<p>A search engine fixes both by building an <strong>inverted index</strong>. Each document is broken into <strong>terms</strong>, and for each term the engine keeps a sorted list of the documents that contain it (the <strong>postings list</strong>). Finding &quot;coffee&quot; is now one dictionary lookup. Finding &quot;coffee AND house&quot; is the intersection of two sorted lists.</p>
+<figure><img src="../images/lesson-10-1.svg" alt="Documents are split into terms; the inverted index maps each term to the documents that contain it" /><figcaption>The index is organised by word. The cost of a query depends on how many documents match its terms, not on how many documents exist.</figcaption></figure>
+<p>The catch is in the word <em>copy</em>. The source of truth stays in the database. Something has to notice each change, turn it into a document and send it to the engine, and the engine then batches changes before showing them. So a search engine is <strong>eventually consistent</strong> with its source by construction. How eventual is a number you can measure, and section 7 shows how.</p>
+<blockquote class="rule">
+<p><strong>Rule: never make a money decision from the search copy.</strong>
+Use search to <em>find</em> things. Before charging, refunding or showing a final price, re-read the record from the system that owns it.</p>
+</blockquote>
+<h2 id="2-analysis-how-text-becomes-terms">2. Analysis: how text becomes terms</h2>
+<p>A query only matches if it produces <em>exactly</em> the same terms as the document did. The pipeline that produces them is the <strong>analysis chain</strong>: optional character filters, then one <strong>tokenizer</strong> (splits the string), then a series of <strong>token filters</strong> (each adds, changes or drops tokens). There are two chains per text field: one at index time and one at query time.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Component</th>
+<th>What it does</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>StandardTokenizer</td>
+<td>Splits on word boundaries and punctuation</td>
+<td>Good default; loses the original punctuation</td>
+</tr>
+<tr>
+<td>KeywordTokenizer</td>
+<td>Keeps the whole value as one token</td>
+<td>Useful for exact matching, or when later filters do the splitting</td>
+</tr>
+<tr>
+<td>LowerCaseFilter</td>
+<td><code>Coffee</code> → <code>coffee</code></td>
+<td>Must be on both sides, or matches go missing</td>
+</tr>
+<tr>
+<td>StopFilter</td>
+<td>Drops &quot;the&quot;, &quot;of&quot;…</td>
+<td>Smaller index; a band called &quot;The The&quot; becomes unsearchable</td>
+</tr>
+<tr>
+<td>Stemmer (Porter, KStem)</td>
+<td><code>burgers</code> → <code>burger</code></td>
+<td>Higher recall, lower precision; brand names get mangled</td>
+</tr>
+<tr>
+<td>Synonym filter</td>
+<td><code>tv</code> → <code>tv, television</code></td>
+<td>At index time, changing the list means a full reindex</td>
+</tr>
+<tr>
+<td>Word delimiter</td>
+<td>Splits and joins at hyphens, digits, case changes</td>
+<td>Great for product names; multiplies tokens</td>
+</tr>
+<tr>
+<td>EdgeNGram</td>
+<td><code>pizza</code> → <code>p, pi, piz…</code></td>
+<td>Fast type-ahead; a much larger index</td>
+</tr>
+</tbody>
+</table></div>
+<p>You do not have to guess what a chain does. Solr will run it for you:</p>
+<pre><code class="language-bash">curl<span class="w"> </span>-sG<span class="w"> </span>http://solr.example.com:8983/solr/products/analysis/field<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--data-urlencode<span class="w"> </span><span class="s1">'analysis.fieldtype=text_products'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--data-urlencode<span class="w"> </span><span class="s2">"analysis.fieldvalue=Anna's Coffee-Maker 24x7"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-d<span class="w"> </span><span class="nv">wt</span><span class="o">=</span>json
+</code></pre>
+<p>For a typical product-name chain the stages would be:</p>
+<pre><code class="language-text">KeywordTokenizer      [Anna's Coffee-Maker 24x7]
+WordDelimiterGraph    [AnnasCoffeeMaker24x7, Anna, s, Coffee, Maker, 24, x, 7]
+LowerCase             [annascoffeemaker24x7, anna, s, coffee, maker, 24, x, 7]
+Synonym               [… same …, 7, seven]
+</code></pre>
+<p>One name becomes many terms. It can be found by <code>coffee</code>, by <code>coffee maker</code> and by a customer who types the whole name with no spaces. The exact tokens depend on the filter's options, which is why you run the tool. The <em>query</em> chain may be different, which is fine: the two chains must <em>meet</em>, not be identical.</p>
+<p>There is no stemmer in this chain, so <code>maker</code> does not match <code>makers</code> through this field alone. That can be a reasonable choice for names, and it is worth knowing before you hunt for a bug.</p>
+<blockquote class="trap">
+<p><strong>Trap: changing the index chain does nothing to existing documents.</strong>
+The chain runs when a document is written. Edit the schema and reload, and old documents keep their old terms until each is indexed again. Half the collection then behaves one way and half the other.</p>
+</blockquote>
+<h2 id="3-schema-indexed-stored-docvalues">3. Schema: indexed, stored, docValues</h2>
+<p>Each field can be kept in up to three separate structures. Most schema mistakes come from not knowing which one a feature needs.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Flag</th>
+<th>Structure</th>
+<th>Needed for</th>
+<th>Not needed for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>indexed</code></td>
+<td>Term → documents</td>
+<td>Searching and filtering</td>
+<td>Showing the value</td>
+</tr>
+<tr>
+<td><code>stored</code></td>
+<td>Document → original value (compressed blocks)</td>
+<td>Returning the value in <code>fl</code></td>
+<td>Searching</td>
+</tr>
+<tr>
+<td><code>docValues</code></td>
+<td>Document → value, as a column on disk</td>
+<td>Sorting, faceting, grouping, functions such as distance</td>
+<td>Full-text matching</td>
+</tr>
+</tbody>
+</table></div>
+<p>(docValues can also serve values for <code>fl</code> when a field is not stored, which is the default for many field types.)</p>
+<p>What a typical shop schema looks like:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Flags</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>name</code></td>
+<td>string</td>
+<td>indexed, stored</td>
+<td>The exact value, for display. Not analysed</td>
+</tr>
+<tr>
+<td><code>name_t</code></td>
+<td>text_products</td>
+<td>indexed, <strong>not stored</strong></td>
+<td>The searchable version, filled by a <code>copyField</code></td>
+</tr>
+<tr>
+<td><code>name_suggest</code></td>
+<td>text_prefix</td>
+<td>indexed, not stored</td>
+<td>For type-ahead</td>
+</tr>
+<tr>
+<td><code>rating</code></td>
+<td>pdouble</td>
+<td>docValues</td>
+<td>Sorted on</td>
+</tr>
+<tr>
+<td><code>store_location</code></td>
+<td>location</td>
+<td>docValues</td>
+<td>Distance filter and distance boost</td>
+</tr>
+<tr>
+<td><code>product_group</code></td>
+<td>string</td>
+<td>docValues, not stored</td>
+<td>Collapsing sizes and colours into one result</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>name</code> is copied into two destinations. This is a standard pattern: write the value once, analyse it several ways, and let each query choose the field that suits it. Copy destinations are left unstored because they only repeat the original.</p>
+<p>A <strong>dynamic field</strong> is a naming rule (<code>*_s</code> is a string) that saves declaring every field. It is convenient, but a typo creates a new field instead of an error.</p>
+<h2 id="4-solrcloud-collections-shards-replicas-zookeeper">4. SolrCloud: collections, shards, replicas, ZooKeeper</h2>
+<p>The vocabulary first, because people mix it up constantly:</p>
+<ul>
+<li><strong>Collection</strong>: the logical index you query, such as <code>products</code>. An <strong>alias</strong> is a second name for one, which lets you rebuild a new collection and switch readers instantly.</li>
+<li><strong>Shard</strong>: a slice of the documents. Sharding splits work that is too big for one machine. By default every query has to ask every shard, so it has a cost.</li>
+<li><strong>Replica</strong>: a copy of a shard. Replicas add read capacity and availability.</li>
+<li><strong>Core</strong>: one replica on one node, with real Lucene files. The word survives from before SolrCloud, when a core <em>was</em> the index.</li>
+<li><strong>Segment</strong>: the immutable files inside a core. New documents go into new segments; merges combine them. An update is a delete mark plus an add.</li>
+</ul>
+<p>Replicas come in three types:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Type</th>
+<th>How it stays current</th>
+<th>Can lead?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>NRT</strong></td>
+<td>Indexes every document itself</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><strong>TLOG</strong></td>
+<td>Keeps a transaction log and copies finished segments from the leader</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><strong>PULL</strong></td>
+<td>Only copies segments</td>
+<td>No</td>
+</tr>
+</tbody>
+</table></div>
+<p>PULL is how you separate reading from writing: indexing load stays on the leader, and read pods can be scaled freely.</p>
+<p><strong>ZooKeeper</strong> holds the cluster's shared state: which nodes are live, which replica leads each shard, and the config sets. It is not in the query path, but if it loses quorum, leaders cannot be elected and writes stop. A SolrJ cloud client reads the cluster state and routes by itself. A plain HTTP client knows only a URL, usually a load balancer.</p>
+<h3 id="how-many-shards">How many shards?</h3>
+<p>The usual advice is to shard only when you must. A single shard can comfortably hold tens of millions of small documents; measure before splitting. When reading <code>CLUSTERSTATUS</code> and core status, look at three things: the number of shards (fan-out cost), the number of deleted but unmerged documents (wasted space), and core size against the memory left for the operating system's page cache.</p>
+<p>If you do need shards, look for a natural partition. A shop that delivers by city can use the <code>implicit</code> router, name its shards by region and set the <code>shards</code> parameter (or <code>_route_</code>) from the customer's city. A query then asks one shard instead of all of them, and the fan-out cost disappears.</p>
+<h2 id="5-how-a-query-runs">5. How a query runs</h2>
+<p>A request to <code>/select</code> goes through these conceptual steps:</p>
+<ol>
+<li><strong>Parse <code>q</code>.</strong> <code>defType</code> or a <code>{!parser}</code> prefix picks the parser. <code>lucene</code> is strict syntax. <code>edismax</code> is for text typed by people: it searches several fields with weights (<code>qf</code>) and survives bad input.</li>
+<li><strong>Apply each <code>fq</code></strong> (filter query). Filters restrict the result and do <em>not</em> affect the score. Each is cached separately in the <strong>filter cache</strong>.</li>
+<li><strong>Score and sort</strong> what remains, keeping only the top <code>start + rows</code>.</li>
+<li><strong>Facet</strong>: count values over all matches, usually from docValues.</li>
+<li><strong>Fetch <code>fl</code></strong>, the returned fields, for just the documents being returned.</li>
+</ol>
+<p>A realistic product search:</p>
+<pre><code class="language-text">q       = coffee maker
+defType = edismax
+qf      = name_t^5 description_t
+fq      = in_stock:true
+fq      = category:kitchen
+fq      = {!collapse field=product_group nullPolicy=expand}
+fl      = id,name,price,score
+rows    = 20
+timeAllowed = 500
+</code></pre>
+<h3 id="the-filter-cache-is-where-speed-comes-from">The filter cache is where speed comes from</h3>
+<p>For each distinct <code>fq</code>, Solr remembers the set of matching documents. For a broad filter that set is a bitmap with one bit per document, so with 40 million documents (deleted ones included) an entry costs up to 40 M ÷ 8 = <strong>5 MB</strong>. A cache of 500 entries therefore has a worst case of 2.5 GB of heap. Small sets are stored more compactly, so the real figure is usually well below that. Work it out before raising the size.</p>
+<p>A high hit ratio with many evictions says the cache is full of filters nobody asks for twice. Two patterns usually cause this:</p>
+<ul>
+<li><strong>A distance filter using the user's exact coordinates.</strong> Nearly every user has different coordinates, so nearly every request makes a new entry.</li>
+<li><strong><code>offer_end:[NOW TO *]</code>.</strong> <code>NOW</code> is the current millisecond, so this filter is almost never the same twice. Round it: <code>[NOW/HOUR TO *]</code>.</li>
+</ul>
+<p>The standard fix for a one-off filter is <code>{!cache=false}</code>.</p>
+<p>Measure latency in percentiles. Search has a long tail: a median of 15 ms can sit beside a p99 of 400 ms, and an average somewhere between describes nobody.</p>
+<h3 id="deep-paging-and-why-start100000-is-a-bad-idea">Deep paging, and why <code>start=100000</code> is a bad idea</h3>
+<p>To return rows 10,000–10,020, Solr must collect and sort 10,020. With 7 shards, <em>each</em> shard sends its own best 10,020, so the coordinator merges 70,140 entries to give you 20. The cost grows with the page number.</p>
+<p><strong>cursorMark</strong> fixes this. You sort on something that ends in a unique field, Solr returns a mark that encodes &quot;the last thing you saw&quot;, and the next request starts from there. The cost per page stays roughly constant:</p>
+<pre><code class="language-text">first:  q=*:*  rows=1000  sort=id asc  cursorMark=*
+then:   …the same…                     cursorMark=&lt;nextCursorMark from the last reply&gt;
+stop:   when the mark no longer changes
+</code></pre>
+<p>Cursors cannot jump to page 50, so use them for exports and infinite scroll.</p>
+<h2 id="6-relevance-bm25-and-boosts">6. Relevance: BM25 and boosts</h2>
+<p>Solr's default score is <strong>BM25</strong>. In its textbook form, for each query term found in a document:</p>
+<pre><code class="language-text">score(term, doc) = idf(term) × tf·(k1+1) / ( tf + k1·(1 − b + b·docLen/avgDocLen) )
+
+defaults: k1 = 1.2   b = 0.75
+</code></pre>
+<p>(Recent Lucene versions drop the constant <code>k1+1</code>. The order of results is the same.)</p>
+<ul>
+<li><strong>idf</strong>: rare words count more. &quot;Espresso&quot; says far more than &quot;kitchen&quot;.</li>
+<li><strong>tf with saturation</strong>: the second occurrence of a word helps, the twentieth barely does. <code>k1</code> sets how fast it flattens.</li>
+<li><strong>Length</strong>: a match in a short field beats one in a long field. <code>b</code> sets how much.</li>
+</ul>
+<p>Text score alone is rarely what a business wants, so you mix in signals such as popularity, stock or distance. An additive boost (<code>bq</code>, <code>bf</code>) adds points, and needs retuning whenever the text scores shift. A multiplicative boost (edismax <code>boost</code>) scales the score and is more predictable. For &quot;shops near me&quot;:</p>
+<pre><code class="language-text">{!edismax boost=recip(geodist(),1,1,3) v='*:*'}
+
+recip(x,m,a,b) = a / (m·x + b) = 1 / (km + 3)
+</code></pre>
+<p>With <code>v='*:*'</code> every document gets the same text score, so the order is <em>entirely</em> distance: 0.33 at 0 km, 0.25 at 1 km and 0.125 at 5 km. The <code>3</code> is what stops a shop 10 metres away from crushing one 200 metres away.</p>
+<p>To see why a document ranked where it did, add <code>debugQuery=true</code> and read the score tree. Do that before touching a boost.</p>
+<h2 id="7-indexing-and-commits">7. Indexing and commits</h2>
+<p>Sending a document to Solr does not make it searchable. Two separate events matter:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>Hard commit</th>
+<th>Soft commit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Question it answers</td>
+<td>Is it <strong>durable</strong> on disk?</td>
+<td>Is it <strong>visible</strong> to queries?</td>
+</tr>
+<tr>
+<td>What it does</td>
+<td>Flushes segments, fsyncs, starts a new transaction log</td>
+<td>Opens a new searcher without the fsync</td>
+</tr>
+<tr>
+<td>Cost</td>
+<td>Disk I/O</td>
+<td>Throws away the searcher's caches, then re-warms</td>
+</tr>
+<tr>
+<td>Usual setting</td>
+<td>15–60 s, <code>openSearcher=false</code></td>
+<td>As long as the product tolerates</td>
+</tr>
+</tbody>
+</table></div>
+<p>&quot;Near-real-time&quot; (NRT) search means relying on cheap soft commits instead of expensive hard ones for visibility. A typical configuration:</p>
+<pre><code class="language-xml"><span class="nt">&lt;autoCommit&gt;</span>
+<span class="w">  </span><span class="nt">&lt;maxTime&gt;</span>60000<span class="nt">&lt;/maxTime&gt;</span><span class="w">           </span><span class="cm">&lt;!-- durable every 60 s --&gt;</span>
+<span class="w">  </span><span class="nt">&lt;openSearcher&gt;</span>false<span class="nt">&lt;/openSearcher&gt;</span>
+<span class="nt">&lt;/autoCommit&gt;</span>
+<span class="nt">&lt;autoSoftCommit&gt;</span>
+<span class="w">  </span><span class="nt">&lt;maxTime&gt;</span>300000<span class="nt">&lt;/maxTime&gt;</span><span class="w">          </span><span class="cm">&lt;!-- visible every 300 s... on NRT replicas --&gt;</span>
+<span class="nt">&lt;/autoSoftCommit&gt;</span>
+</code></pre>
+<p>Reading that, you would predict that a change takes up to 300 seconds to show. <strong>If readers use PULL replicas, you would be wrong.</strong> PULL replicas (and TLOG followers) do not index anything, so they have nothing to soft-commit. They poll the leader, copy whatever it last <em>hard</em>-committed, and open a searcher on it. So the setting that controls what customers see is <code>autoCommit</code>. Lowering the 300 would do nothing for those readers.</p>
+<p>You can check which is true in any cluster: poll the metric <code>SEARCHER.searcher.openedAt</code> on a read replica for a few minutes and note how often it changes.</p>
+<p>Replicas also switch at slightly different moments. During that gap, refreshing the same page through a load balancer can show a change, then hide it, then show it again.</p>
+<h3 id="full-delta-and-atomic-updates">Full, delta and atomic updates</h3>
+<ul>
+<li><strong>Full reindex</strong>: rebuild everything from the source. Needed after schema changes and as the final answer to drift. Safest into a new collection, followed by an alias switch.</li>
+<li><strong>Delta</strong>: send only changed documents, whole.</li>
+<li><strong>Atomic update</strong>: send only changed <em>fields</em>, as <code>{&quot;id&quot;:&quot;1&quot;,&quot;rating&quot;:{&quot;set&quot;:4.2}}</code>. Solr reads the old document, applies the change and rewrites the whole thing, so it saves your effort, not Solr's. It can only rebuild fields that are stored or have docValues. A field with neither (and not a copy target) is silently lost.</li>
+</ul>
+<p>That rewriting is where deleted documents come from: every update leaves a corpse until a merge removes it. A heavily updated collection can carry one dead document for every two live ones.</p>
+<blockquote class="trap">
+<p><strong>Trap: committing from client code.</strong>
+Calling <code>commit()</code> after every document, or worse inside a loop, forces a new searcher and empties the caches each time. Let the server's <code>autoCommit</code> decide, or pass <code>commitWithin</code>.</p>
+</blockquote>
+<h2 id="8-what-a-typical-feed-looks-like">8. What a typical feed looks like</h2>
+<p>The main path is event-driven. A service changes a product and publishes an event to Kafka. An indexer consumes it, enriches it and writes it to Solr.</p>
+<figure><img src="../images/lesson-10-2.svg" alt="Write path from MySQL through Kafka and the search consumer to the Solr leader, then to PULL replicas and the search API" /><figcaption>Every box can be late or wrong by itself. The orange text is the way each one fails.</figcaption></figure>
+<ul>
+<li><strong>Producer</strong>: the catalogue service publishes the <em>whole</em> product after saving it, so the indexer does not have to call back.</li>
+<li><strong>Consumer</strong>: a batch listener with manual acknowledgement.</li>
+<li><strong>Write</strong>: atomic updates when several writers own different fields of one document. For example, the catalogue owns name and price, the stock service owns <code>in_stock</code>, and reviews own <code>rating</code>.</li>
+<li><strong>Repair</strong>: a periodic full reindex or a reconciliation job.</li>
+</ul>
+<p>Client settings deserve the same care as the query. Always set a connect timeout, a read timeout and a sensible connection-pool size. Some HTTP client defaults are no read timeout and only <strong>2 connections per host</strong>; with those, one slow Solr node holds every request thread until the service's own health check starves and its pod is killed. Note also that <code>timeAllowed</code> is a hint to Solr to stop early and return partial results. It does not limit how long your socket waits.</p>
+<h2 id="9-where-it-bites">9. Where it bites</h2>
+<h3 id="worked-example-a-the-event-that-went-to-a-topic-nobody-reads">Worked example A: the event that went to a topic nobody reads</h3>
+<p><strong>Symptom:</strong> a product's description is corrected in the database and the log says &quot;search refresh sent&quot;, but search still shows the old text.</p>
+<ul>
+<li><strong>Database</strong>: correct.</li>
+<li><strong>Event sent</strong>: yes, but the shared library has two similar publish methods. The newer one sends to <code>product-updates-v2</code>, prepared for a project that never finished.</li>
+<li><strong>Consumer</strong>: still reads <code>product-updates</code>. The message sits in the other topic, unread.</li>
+</ul>
+<p>The quick check is to ask the broker which groups read a topic. A topic with producers and no consumer groups is a bug or a leftover. <strong>Lesson: &quot;I published the event&quot; proves one hop. Only reading the document back from Solr proves the pipeline.</strong></p>
+<h3 id="worked-example-b-an-acknowledged-message-that-was-never-indexed">Worked example B: an acknowledged message that was never indexed</h3>
+<p>The indexer catches every Solr exception, increments a counter and continues. Then it acknowledges the whole Kafka batch. If Solr is down for two minutes, the updates in those two minutes are consumed and gone, and those products stay stale until something else changes them.</p>
+<p>The choice keeps the pipeline moving past one bad document. The fix is to separate the two cases: send a <em>bad document</em> to a dead-letter topic, but <em>retry</em> when Solr itself is unavailable. And keep a reconciliation job, because some gaps will always get through.</p>
+<h3 id="worked-example-c-one-address-in-front-of-many-clusters">Worked example C: one address in front of many clusters</h3>
+<p><code>search.example.com</code> looks like a Solr host. It is really a layer-7 router with a dozen path rules pointing at several separate clusters. Moving Solr cannot be done with one DNS change, because one name leads to many places. Worse, if a cluster moves while the router still points at the old copy, <strong>writes through the router land on the old side and never reach the new one</strong>.</p>
+<p>So before moving any service, list what each name actually resolves and routes to, and search the code for addresses written as raw IPs, which no DNS change will ever fix. See <a href="16-cloud-migrations.html">Cloud migrations</a>.</p>
+<blockquote class="design">
+<p><strong>Design rule: plan the rebuild before you need it.</strong>
+A derived copy <em>will</em> drift. You are safe if you can rebuild a collection from the source, know how long that takes, and can switch to it with an alias. If you cannot, then Solr has quietly become a source of truth that nobody backs up properly.</p>
+</blockquote>
+<h2 id="10-solr-or-elasticsearch">10. Solr or Elasticsearch?</h2>
+<p>Both are servers around the same library, Apache Lucene. Segments, analysis, BM25, docValues and the commit trade-off are the same ideas under different names.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Concept</th>
+<th>Solr</th>
+<th>Elasticsearch / OpenSearch</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Logical index</td>
+<td>Collection</td>
+<td>Index</td>
+</tr>
+<tr>
+<td>Schema</td>
+<td>Config set in ZooKeeper, usually explicit</td>
+<td>Mapping, often inferred from the first document</td>
+</tr>
+<tr>
+<td>Cluster state</td>
+<td>External ZooKeeper</td>
+<td>Built-in master nodes</td>
+</tr>
+<tr>
+<td>Make visible</td>
+<td>Soft commit</td>
+<td>Refresh (1 s by default)</td>
+</tr>
+<tr>
+<td>Make durable</td>
+<td>Hard commit</td>
+<td>Flush, plus a translog fsync per request by default</td>
+</tr>
+<tr>
+<td>Query language</td>
+<td>URL parameters, JSON API</td>
+<td>JSON DSL</td>
+</tr>
+<tr>
+<td>Deep paging</td>
+<td><code>cursorMark</code></td>
+<td><code>search_after</code></td>
+</tr>
+<tr>
+<td>Strongest at</td>
+<td>Tuned catalogue and text search, tight control</td>
+<td>Logs and analytics, time-based indices, tooling</td>
+</tr>
+</tbody>
+</table></div>
+<p>Many setups run both: Solr for product search, Elasticsearch for logs. The choice matters much less than your analysis chains, your commit settings and whether you can rebuild.</p>
+<h2 id="11-practice">11. Practice</h2>
+<p><strong>Q1.</strong> The shop renames a product. Five minutes later the product page is right, but search shows the old name. Hard commits run every 60 s. List your checks in order.</p>
+<details><summary>Answer</summary>
+<p>Walk the pipeline. The product page proves the database. (1) Was an event published, and to which topic? (2) Does the group that reads that topic have lag, and live members? (3) Did the consumer log an exception for that id? It may have acknowledged anyway. (4) Read the document from the <em>leader</em> by id. (5) Read it from the PULL replicas. Five minutes is five commit cycles, so commit delay is an unlikely cause. If the stored <code>name</code> is new but searching finds only the old name, suspect the copy fields or the analysis.</p>
+</details>
+<p><strong>Q2.</strong> Customers read PULL replicas. Someone proposes lowering <code>autoSoftCommit</code> from 300 s to 5 s, so customers see updates sooner. What do you say?</p>
+<details><summary>Answer</summary>
+<p>It will not work and might hurt. PULL replicas follow the leader's <em>hard</em> commits. A 5 s soft commit only makes the leader open searchers 12 times a minute, discarding its caches while it is also indexing. To shorten the delay, lower <code>autoCommit</code> and watch warm-up time on the replicas, which has to stay well below the interval.</p>
+</details>
+<p><strong>Q3.</strong> A query has <code>fq=country:FR AND in_stock:true AND price:[100 TO 350]</code>. How would you restructure it?</p>
+<details><summary>Answer</summary>
+<p>Split it into three <code>fq</code> parameters. As one string it is one cache entry, reusable only when all three values repeat. Split, <code>country:FR</code> and <code>in_stock:true</code> are each cached once and shared by almost every request. The price range varies by user, so add <code>{!cache=false}</code> to that one.</p>
+</details>
+<p><strong>Q4.</strong> You add a field <code>badge</code> with <code>indexed=true stored=false docValues=false</code>. It works on day one. A week later many documents have lost it. Why?</p>
+<details><summary>Answer</summary>
+<p>Another writer is doing atomic updates on those documents. To apply one, Solr rebuilds the full document from stored fields and docValues. <code>badge</code> has neither, so it vanishes the first time any other field is updated. The fix is to enable docValues or stored, then reindex.</p>
+</details>
+<h2 id="12-cheat-sheet">12. Cheat sheet</h2>
+<p>All of these are read-only GETs. Metric names are from Solr 8 and 9.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Where to look</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Are all replicas healthy? Who leads?</td>
+<td><code>/solr/admin/collections?action=CLUSTERSTATUS</code></td>
+</tr>
+<tr>
+<td>How many docs, deleted docs, segments, GB?</td>
+<td><code>/solr/admin/cores?action=STATUS</code></td>
+</tr>
+<tr>
+<td>What are the commit settings?</td>
+<td><code>/solr/&lt;coll&gt;/config/updateHandler</code></td>
+</tr>
+<tr>
+<td>When did this replica last refresh?</td>
+<td><code>/solr/admin/metrics?group=core&amp;prefix=SEARCHER.searcher.openedAt</code></td>
+</tr>
+<tr>
+<td>Is the filter cache helping?</td>
+<td><code>/solr/admin/metrics?group=core&amp;prefix=CACHE.searcher.filterCache</code></td>
+</tr>
+<tr>
+<td>How slow are queries?</td>
+<td><code>/solr/admin/metrics?group=core&amp;prefix=QUERY./select.requestTimes</code> (read p95 and p99)</td>
+</tr>
+<tr>
+<td>How is this field defined?</td>
+<td><code>/solr/&lt;coll&gt;/schema/fields/&lt;field&gt;</code></td>
+</tr>
+<tr>
+<td>Why does this text not match?</td>
+<td><code>/solr/&lt;coll&gt;/analysis/field</code> for both the value and the query</td>
+</tr>
+<tr>
+<td>Why did this rank here?</td>
+<td><code>debugQuery=true</code> on the query</td>
+</tr>
+<tr>
+<td>What is in the document right now?</td>
+<td><code>/solr/&lt;coll&gt;/get?id=…</code> (real-time, sees uncommitted) against <code>/select?q=id:…</code> (committed)</td>
+</tr>
+</tbody>
+</table></div>
+<p>A request through a load balancer reaches <em>one</em> replica, so cache and latency figures are per replica, not totals.</p>
+</article><div class="pn"><a href="09-document-widecolumn-stores.html"><small>Previous</small>Document and wide-column stores (MongoDB and HBase)</a><a class="nx" href="11-kafka.html"><small>Next</small>Kafka and event streaming</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-search-is-a-derived-inverted-copy">1. The one idea: search is a derived, inverted copy</a></li><li><a href="#2-analysis-how-text-becomes-terms">2. Analysis: how text becomes terms</a></li><li><a href="#3-schema-indexed-stored-docvalues">3. Schema: indexed, stored, docValues</a></li><li><a href="#4-solrcloud-collections-shards-replicas-zookeeper">4. SolrCloud: collections, shards, replicas, ZooKeeper</a></li><li><a href="#5-how-a-query-runs">5. How a query runs</a></li><li><a href="#6-relevance-bm25-and-boosts">6. Relevance: BM25 and boosts</a></li><li><a href="#7-indexing-and-commits">7. Indexing and commits</a></li><li><a href="#8-what-a-typical-feed-looks-like">8. What a typical feed looks like</a></li><li><a href="#9-where-it-bites">9. Where it bites</a></li><li><a href="#10-solr-or-elasticsearch">10. Solr or Elasticsearch?</a></li><li><a href="#11-practice">11. Practice</a></li><li><a href="#12-cheat-sheet">12. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

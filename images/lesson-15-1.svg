@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 286.0" role="img" aria-label="Row layout keeps each record together; columnar layout keeps each column together"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="286.0" fill="#F2F4F6"/>
+        <defs><marker id="mk151" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="16" class="svg-title svg-accent">ROW STORE (MySQL): one record at a time</text>
+        <rect x="0" y="28" width="280" height="34" rx="9" class="fill-sunken"/><rect x="0" y="28" width="280" height="34" rx="9" class="stroke-accent"/>
+        <text x="10" y="50" class="svg-label svg-ink">id 1 · CARD · 50 · ok</text>
+        <rect x="290" y="28" width="280" height="34" rx="9" class="fill-surface"/><rect x="290" y="28" width="280" height="34" rx="9" class="stroke-line"/>
+        <text x="300" y="50" class="svg-label svg-ink">id 2 · CASH · 20 · ok</text>
+        <rect x="580" y="28" width="280" height="34" rx="9" class="fill-surface"/><rect x="580" y="28" width="280" height="34" rx="9" class="stroke-line"/>
+        <text x="590" y="50" class="svg-label svg-ink">id 3 · CARD · 75 · ok</text>
+        <text x="0" y="84" class="svg-label svg-muted">WHERE id = 1 reads the first box.   sum(amount) must read all three, and discard most of each.</text>
+        <text x="0" y="130" class="svg-title svg-accent">COLUMN STORE (ClickHouse): one column at a time</text>
+        <rect x="0" y="142" width="205" height="34" rx="9" class="fill-surface"/><rect x="0" y="142" width="205" height="34" rx="9" class="stroke-line"/>
+        <text x="10" y="164" class="svg-label svg-ink">id: 1, 2, 3</text>
+        <rect x="215" y="142" width="205" height="34" rx="9" class="fill-surface"/><rect x="215" y="142" width="205" height="34" rx="9" class="stroke-line"/>
+        <text x="225" y="164" class="svg-label svg-ink">type: card, cash, card</text>
+        <rect x="430" y="142" width="205" height="34" rx="9" class="fill-sunken"/><rect x="430" y="142" width="205" height="34" rx="9" class="stroke-accent"/>
+        <text x="440" y="164" class="svg-label svg-ink">amount: 50, 20, 75</text>
+        <rect x="645" y="142" width="205" height="34" rx="9" class="fill-surface"/><rect x="645" y="142" width="205" height="34" rx="9" class="stroke-line"/>
+        <text x="655" y="164" class="svg-label svg-ink">status: ok ×3</text>
+        <text x="0" y="198" class="svg-label svg-muted">sum(amount) reads one box.   SELECT * WHERE id = 1 must visit every box to rebuild one row.</text>
+        <text x="0" y="232" class="svg-label svg-accent">Similar values side by side also compress far better: &quot;ok&quot; repeated a million times is tiny.</text>
+      </svg>

@@ -1,0 +1,704 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Document and wide-column stores (MongoDB and HBase) · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html" aria-current=page><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 09 of 16 · about 20 min</p><h1 id="document-and-wide-column-stores-mongodb-and-hbase">Document and wide-column stores (MongoDB and HBase)</h1>
+<p>A relational database lets you store data first and decide later how to read it. Document and wide-column stores reverse that: you choose the reads first, then shape the data so each one touches a single place. Do that well and they scale to sizes one MySQL server cannot hold. Do it badly and no amount of hardware helps. The habit to take away: <strong>before choosing a store or a key, write down the exact queries.</strong></p>
+<p>All the examples use an invented online shop. Names and numbers are illustrative.</p>
+<h2 id="1-the-one-idea-data-that-is-read-together-lives-together">1. The one idea: data that is read together lives together</h2>
+<p>You know tables, joins and indexes from lesson 07. You do not need to have used MongoDB or HBase.</p>
+<p>In a relational design, an order is spread over four tables. Reading it means a join, which is cheap while all four live on one machine. Now split the data over twenty machines. The order's rows may be on different ones, so the join becomes network calls, and changing them together becomes a distributed transaction.</p>
+<p>Both families in this lesson avoid the problem the same way: <strong>they pick one unit that always lives on one machine, and make that unit fast and atomic.</strong></p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>Document store</th>
+<th>Wide-column store</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Example</td>
+<td>MongoDB</td>
+<td>HBase, Bigtable, Cassandra</td>
+</tr>
+<tr>
+<td>The unit</td>
+<td>A <strong>document</strong>: nested JSON-like object</td>
+<td>A <strong>row</strong> (in Cassandra, a partition)</td>
+</tr>
+<tr>
+<td>You find it by</td>
+<td>Any indexed field</td>
+<td>The row key, or a range of row keys</td>
+</tr>
+<tr>
+<td>Atomic within</td>
+<td>One document, cheaply</td>
+<td>One row</td>
+</tr>
+<tr>
+<td>Joins</td>
+<td>Limited (<code>$lookup</code>)</td>
+<td>None</td>
+</tr>
+<tr>
+<td>Best at</td>
+<td>Objects with varied shape, read whole</td>
+<td>Huge volumes of small writes, read by key or range</td>
+</tr>
+<tr>
+<td>Typical size</td>
+<td>Gigabytes to a few terabytes</td>
+<td>Terabytes to petabytes</td>
+</tr>
+</tbody>
+</table></div>
+<p>In exchange you give up some flexibility. A question you did not plan for may need a new index, a second copy of the data, or a full scan.</p>
+<blockquote class="rule">
+<p><strong>Rule: the query list comes first.</strong>
+For each query, write: what it filters on, how it sorts, how many results, how often, and how fresh. If you cannot fill in the list, start with a relational database: it is the most forgiving of not knowing.</p>
+</blockquote>
+<h2 id="2-choosing-a-store-by-access-pattern">2. Choosing a store by access pattern</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>You need to…</th>
+<th>Reach for</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Change several things together, report in ways nobody predicted</td>
+<td>Relational</td>
+<td>Transactions and joins</td>
+</tr>
+<tr>
+<td>Fetch one value by exact key, in under a millisecond</td>
+<td>Redis, Aerospike</td>
+<td>Lesson 08</td>
+</tr>
+<tr>
+<td>Load and save a whole object whose fields vary</td>
+<td>Document</td>
+<td>One read, no joins, no migration for each new field</td>
+</tr>
+<tr>
+<td>Store billions of events and read &quot;the last 50 for this device&quot;</td>
+<td>Wide-column</td>
+<td>Sorted by key, so a range is one sequential read</td>
+</tr>
+<tr>
+<td>Match words and rank results</td>
+<td>Search engine</td>
+<td>Lesson 10</td>
+</tr>
+<tr>
+<td>Total a column over a billion rows</td>
+<td>Columnar warehouse</td>
+<td>Lesson 15</td>
+</tr>
+</tbody>
+</table></div>
+<p>Despite the name, a <strong>wide-column store is not a columnar database</strong>. A columnar warehouse stores each column separately so that it can add one up quickly. HBase stores whole cells sorted by row, and is poor at &quot;sum this column over everything&quot;.</p>
+<p>And beware of &quot;we may need the scale one day&quot;. One MySQL server with good indexes handles hundreds of gigabytes. A distributed store brings its operational cost on day one.</p>
+<h2 id="3-the-document-model-embed-or-reference">3. The document model: embed or reference</h2>
+<p>An order in the shop, as one document:</p>
+<pre><code class="language-json"><span class="p">{</span>
+<span class="w">  </span><span class="nt">"_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"order-91"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"customer_id"</span><span class="p">:</span><span class="w"> </span><span class="mi">42</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"paid"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"created_at"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2030-01-15T10:30:00Z"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"shipping_address"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"street"</span><span class="p">:</span><span class="w"> </span><span class="s2">"1 Example Road"</span><span class="p">,</span><span class="w"> </span><span class="nt">"city"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Exampleton"</span><span class="w"> </span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"items"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="p">{</span><span class="w"> </span><span class="nt">"product_id"</span><span class="p">:</span><span class="w"> </span><span class="mi">7</span><span class="p">,</span><span class="w"> </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Blue mug"</span><span class="p">,</span><span class="w"> </span><span class="nt">"price"</span><span class="p">:</span><span class="w"> </span><span class="mi">900</span><span class="p">,</span><span class="w"> </span><span class="nt">"qty"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="p">},</span>
+<span class="w">    </span><span class="p">{</span><span class="w"> </span><span class="nt">"product_id"</span><span class="p">:</span><span class="w"> </span><span class="mi">9</span><span class="p">,</span><span class="w"> </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Tea towel"</span><span class="p">,</span><span class="w"> </span><span class="nt">"price"</span><span class="p">:</span><span class="w"> </span><span class="mi">600</span><span class="p">,</span><span class="w"> </span><span class="nt">"qty"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="p">}</span>
+<span class="w">  </span><span class="p">]</span>
+<span class="p">}</span>
+</code></pre>
+<p>The items and address are <strong>embedded</strong>. The customer is a <strong>reference</strong>. One read gives everything needed to show the order, and one write changes it atomically.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Embed if…</th>
+<th>Reference if…</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>How many children?</td>
+<td>Few, with a natural limit</td>
+<td>Many, or growing without end</td>
+</tr>
+<tr>
+<td>Read with the parent?</td>
+<td>Nearly always</td>
+<td>Often alone</td>
+</tr>
+<tr>
+<td>Who else uses it?</td>
+<td>Only this parent</td>
+<td>Many parents share it</td>
+</tr>
+<tr>
+<td>How often does it change?</td>
+<td>Rarely, or it <em>should</em> be frozen</td>
+<td>Often, and every copy must follow</td>
+</tr>
+</tbody>
+</table></div>
+<p>Notice that <code>name</code> and <code>price</code> are copied from the product. That is deliberate. An order must show the price <em>on the day</em>, even if the product changes. Copying is right for <strong>history</strong>, and risky for <strong>current facts</strong>: a copied <code>stock</code> field would be wrong within minutes.</p>
+<p>Two patterns sit in between:</p>
+<ul>
+<li><strong>Subset:</strong> a product embeds its ten latest reviews for the page, while the full set lives in a <code>reviews</code> collection.</li>
+<li><strong>Bucket:</strong> instead of a document per sensor reading, or one endless array, use one document per sensor <em>per hour</em>. Each is bounded, and there are far fewer of them. (MongoDB's time-series collections do this for you.)</li>
+</ul>
+<blockquote class="trap">
+<p><strong>Trap: &quot;schemaless&quot; means the schema is in your code.</strong>
+MongoDB accepts <code>price: &quot;900&quot;</code> next to <code>price: 900</code>, and a numeric query silently misses the string. Every reader must then handle every shape ever written. Add <code>$jsonSchema</code> validation to the collection, and a <code>schema_version</code> field when shapes change.</p>
+</blockquote>
+<p>MongoDB does have multi-document transactions, and <code>$lookup</code> does a left join. Both are useful now and then. If <em>most</em> operations need them, the data wants to be relational.</p>
+<h2 id="4-indexes-in-mongodb-esr-and-explain">4. Indexes in MongoDB: ESR and explain</h2>
+<p>MongoDB indexes are B-trees too, so lesson 07 still applies: left prefix, covering, and a cost on every write. Two differences: an index on an array field has <strong>one entry per element</strong> (a <em>multikey</em> index), and a compound index is designed with the <strong>ESR rule</strong>:</p>
+<ol>
+<li><strong>E</strong>quality fields first: narrow to one exact section.</li>
+<li><strong>S</strong>ort fields next: that section is already in order, so nothing needs sorting.</li>
+<li><strong>R</strong>ange fields last: checked while walking in order.</li>
+</ol>
+<p>Take &quot;this customer's paid orders over a given total, newest first&quot;:</p>
+<pre><code class="language-javascript"><span class="nx">db</span><span class="p">.</span><span class="nx">orders</span><span class="p">.</span><span class="nx">find</span><span class="p">({</span><span class="w"> </span><span class="nx">customer_id</span><span class="o">:</span><span class="w"> </span><span class="mf">42</span><span class="p">,</span><span class="w"> </span><span class="nx">status</span><span class="o">:</span><span class="w"> </span><span class="s2">"paid"</span><span class="p">,</span><span class="w"> </span><span class="nx">total</span><span class="o">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">$gt</span><span class="o">:</span><span class="w"> </span><span class="mf">5000</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">})</span>
+<span class="w">         </span><span class="p">.</span><span class="nx">sort</span><span class="p">({</span><span class="w"> </span><span class="nx">created_at</span><span class="o">:</span><span class="w"> </span><span class="o">-</span><span class="mf">1</span><span class="w"> </span><span class="p">})</span>
+<span class="w">         </span><span class="p">.</span><span class="nx">limit</span><span class="p">(</span><span class="mf">20</span><span class="p">)</span>
+
+<span class="nx">db</span><span class="p">.</span><span class="nx">orders</span><span class="p">.</span><span class="nx">createIndex</span><span class="p">({</span><span class="w"> </span><span class="nx">customer_id</span><span class="o">:</span><span class="w"> </span><span class="mf">1</span><span class="p">,</span><span class="w"> </span><span class="nx">status</span><span class="o">:</span><span class="w"> </span><span class="mf">1</span><span class="p">,</span><span class="w"> </span><span class="nx">created_at</span><span class="o">:</span><span class="w"> </span><span class="o">-</span><span class="mf">1</span><span class="p">,</span><span class="w"> </span><span class="nx">total</span><span class="o">:</span><span class="w"> </span><span class="mf">1</span><span class="w"> </span><span class="p">})</span>
+<span class="c1">//                      E              E          S               R</span>
+</code></pre>
+<p>Put <code>total</code> before <code>created_at</code> and the matching entries come out ordered by total, so all of them must be collected and sorted by date before you get your 20. ESR is a guideline: if the range is extremely selective (3 matches out of a million), putting it earlier and sorting 3 rows may win. Measure.</p>
+<h3 id="reading-explain">Reading explain</h3>
+<pre><code class="language-javascript"><span class="nx">db</span><span class="p">.</span><span class="nx">orders</span><span class="p">.</span><span class="nx">find</span><span class="p">({</span><span class="w"> </span><span class="err">…</span><span class="w"> </span><span class="p">}).</span><span class="nx">sort</span><span class="p">({</span><span class="w"> </span><span class="err">…</span><span class="w"> </span><span class="p">}).</span><span class="nx">explain</span><span class="p">(</span><span class="s2">"executionStats"</span><span class="p">)</span>
+</code></pre>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Good</th>
+<th>Bad</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Stage</td>
+<td><code>IXSCAN</code>, then <code>FETCH</code></td>
+<td><code>COLLSCAN</code>: every document read</td>
+</tr>
+<tr>
+<td><code>SORT</code> stage</td>
+<td>Absent</td>
+<td>Present: sorting in memory; large sorts spill to disk or fail</td>
+</tr>
+<tr>
+<td><code>totalKeysExamined</code> / <code>nReturned</code></td>
+<td>Close to 1</td>
+<td>Hundreds: the index barely narrows</td>
+</tr>
+<tr>
+<td><code>totalDocsExamined</code> / <code>nReturned</code></td>
+<td>1, or 0 when covered</td>
+<td>Thousands</td>
+</tr>
+</tbody>
+</table></div>
+<p>The ratio matters more than the time. A bad query is fast on a test collection of 500 documents; its ratio gives it away. For a covered query, remember to exclude <code>_id</code> unless it is in the index.</p>
+<p>Other useful kinds: <strong>unique</strong> (your idempotency key), <strong>partial</strong> (index only <code>status: &quot;open&quot;</code>, far smaller), and <strong>TTL</strong> (deletes documents some time after a date, by a background task that runs about once a minute, so never rely on it to the second).</p>
+<h2 id="5-replica-sets-elections-write-concern-read-preference">5. Replica sets: elections, write concern, read preference</h2>
+<p>A <strong>replica set</strong> is usually three servers: one <strong>primary</strong> that takes all writes, and two <strong>secondaries</strong> that copy its operation log (<strong>oplog</strong>). If the primary disappears, the others elect a new one, typically within about 12 seconds at default settings. Electing needs a <strong>majority</strong> of votes: three members survive losing one; two members survive losing none. During the election there are no writes, so clients need retryable writes (on by default in modern drivers) and sensible timeouts.</p>
+<p>The oplog has a fixed size and covers some <strong>window</strong> of time. A secondary offline for longer than that window cannot catch up and must copy everything again. Same idea as binlog retention in lesson 07.</p>
+<p><strong>Write concern</strong>: how many members must have a write before you are told &quot;done&quot;?</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Done when</th>
+<th>Risk</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>w: 1</code></td>
+<td>The primary has it</td>
+<td>If it dies before copying, the write is <strong>rolled back</strong> after you said &quot;saved&quot;</td>
+</tr>
+<tr>
+<td><code>w: &quot;majority&quot;</code> (the usual default since 5.0)</td>
+<td>Most members have it</td>
+<td>Survives a failover; a little slower</td>
+</tr>
+</tbody>
+</table></div>
+<p>Set a <code>wtimeout</code> too. But a timeout there means <em>unknown</em>, not <em>failed</em>: the write may still complete. Retry only if it is idempotent.</p>
+<p><strong>Read preference</strong>: which member answers?</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Reads from</th>
+<th>Use for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>primary</code> (default)</td>
+<td>The primary</td>
+<td>Anything that must see recent writes</td>
+</tr>
+<tr>
+<td><code>primaryPreferred</code></td>
+<td>The primary, unless it is down</td>
+<td>Pages that may be stale in an emergency</td>
+</tr>
+<tr>
+<td><code>secondary</code> / <code>secondaryPreferred</code></td>
+<td>A secondary</td>
+<td>Reports and exports that tolerate lag</td>
+</tr>
+<tr>
+<td><code>nearest</code></td>
+<td>Lowest network latency</td>
+<td>Several regions</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote class="trap">
+<p><strong>Trap: secondaries are not free capacity.</strong>
+Every secondary already applies every write. And if you spread reads so that all three members run at 60%, losing one leaves two to carry 90% each. To scale out, shard; to avoid reads, cache.</p>
+</blockquote>
+<p><strong>Read concern</strong> is a third dial. <code>local</code> may show data that a failover could later undo; <code>majority</code> shows only what is safe. Write and read concern <code>majority</code> inside a causally consistent session gives you read-your-writes, even from a secondary.</p>
+<h2 id="6-sharding-and-choosing-the-shard-key">6. Sharding and choosing the shard key</h2>
+<p>When one replica set cannot hold the data or the writes, split the collection by a <strong>shard key</strong>. Each shard is itself a replica set. A router, <strong>mongos</strong>, looks up which shard owns which range of keys.</p>
+<figure><img src="../images/lesson-09-1.svg" alt="An application query goes through a router to one of three shards, each a replica set with one primary and two secondaries" /><figcaption>A query containing the shard key goes to one shard. A query without it goes to all of them, and is as slow as the slowest.</figcaption></figure>
+<p>A good shard key has three properties:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Property</th>
+<th>Question</th>
+<th>Failure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>High cardinality</td>
+<td>Are there many distinct values?</td>
+<td><code>status</code> has five values, so there are at most five pieces</td>
+</tr>
+<tr>
+<td>Even frequency</td>
+<td>Is any value far more common?</td>
+<td>One giant customer becomes a <strong>jumbo chunk</strong> that cannot be split</td>
+</tr>
+<tr>
+<td>Not increasing</td>
+<td>Do new values all sort last?</td>
+<td>With <code>created_at</code>, every insert goes to the same shard</td>
+</tr>
+</tbody>
+</table></div>
+<p>And a fourth test: <strong>is it in your common queries?</strong> For <code>orders</code>:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Candidate</th>
+<th>Writes</th>
+<th>&quot;This customer's orders&quot;</th>
+<th>Verdict</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>created_at</code></td>
+<td>All on the last shard</td>
+<td>Asks every shard</td>
+<td>Bad</td>
+</tr>
+<tr>
+<td>hashed <code>_id</code></td>
+<td>Even</td>
+<td>Asks every shard</td>
+<td>Good for writes only</td>
+</tr>
+<tr>
+<td>hashed <code>customer_id</code></td>
+<td>Even</td>
+<td>One shard</td>
+<td>Good, if no customer is enormous</td>
+</tr>
+<tr>
+<td><code>{customer_id, order_id}</code></td>
+<td>Even in most shops</td>
+<td>One shard</td>
+<td>Best: a huge customer can still be split</td>
+</tr>
+</tbody>
+</table></div>
+<p>Changing your mind is possible. Since 4.4 you can <em>refine</em> a key by adding fields, and since 5.0 you can <em>reshard</em> a collection online, but that rewrites all of it. Shard before you are desperate: moving data takes the very capacity you have run out of.</p>
+<h2 id="7-the-wide-column-model-hbase-from-the-inside">7. The wide-column model: HBase from the inside</h2>
+<p>Now turn the scale up. The shop records every page view: billions of rows, rarely changed, read as &quot;show recent views for this customer&quot;.</p>
+<p>HBase is best understood as <strong>one enormous sorted map</strong>:</p>
+<pre><code class="language-text">(row key, column family : qualifier, timestamp)  →  value
+
+customer42   info:name     t=100   "Maria"
+customer42   views:p7      t=105   "mobile"
+customer42   views:p9      t=117   "desktop"
+customer43   info:name     t=090   "Ben"
+</code></pre>
+<ul>
+<li><strong>Row key:</strong> bytes, sorted alphabetically. <em>The only index.</em> So <code>row10</code> sorts before <code>row2</code>; pad numbers with zeros.</li>
+<li><strong>Column family:</strong> declared when the table is created. Each family is stored in its own files. Keep to one or two.</li>
+<li><strong>Qualifier:</strong> a column name, invented freely at write time. Rows can have entirely different columns, and missing ones take no space. Hence &quot;wide&quot;.</li>
+<li><strong>Timestamp:</strong> each cell can keep several versions.</li>
+</ul>
+<p>There are few operations: get one row, put, delete, increment, and <strong>scan</strong> a range of row keys. Anything else is a full scan.</p>
+<h3 id="who-does-what">Who does what</h3>
+<figure><img src="../images/lesson-09-2.svg" alt="A client writes to the write-ahead log and then the MemStore of one region server; the MemStore is flushed to immutable HFiles stored in HDFS" /><figcaption>Data flows along the top and middle. The HMaster is not on the path of reads or writes.</figcaption></figure>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Part</th>
+<th>Job</th>
+<th>If it dies</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Region</strong></td>
+<td>A contiguous range of rows; splits in two when it grows too large</td>
+<td>n/a</td>
+</tr>
+<tr>
+<td><strong>RegionServer</strong></td>
+<td>Serves perhaps a hundred regions</td>
+<td>Its regions are <em>unavailable</em> until reassigned and their logs replayed: seconds to minutes</td>
+</tr>
+<tr>
+<td><strong>HMaster</strong></td>
+<td>Assigns regions, handles splits and schema</td>
+<td>Reads and writes continue, but nothing repairs a failed server. Run a standby</td>
+</tr>
+<tr>
+<td><strong>ZooKeeper</strong></td>
+<td>Tracks who is alive, elects the HMaster</td>
+<td>If its majority is lost, servers lose their sessions and the cluster stops</td>
+</tr>
+<tr>
+<td><strong>HDFS DataNodes</strong></td>
+<td>Store file blocks, normally three copies</td>
+<td>Other copies serve; missing ones are rebuilt</td>
+</tr>
+<tr>
+<td><strong>HDFS NameNode</strong></td>
+<td>Knows which blocks make up each file</td>
+<td>No files can be opened or created. Run an active and a standby</td>
+</tr>
+</tbody>
+</table></div>
+<p>Each region is served by <em>one</em> RegionServer at a time. That gives strong consistency with no voting, and it is also why a server's death means a short outage for its rows. The client finds the right server from a lookup table (<code>hbase:meta</code>), and caches the answer.</p>
+<h3 id="the-write-path-and-why-it-is-fast">The write path, and why it is fast</h3>
+<ol>
+<li>Append the change to the <strong>write-ahead log</strong> (WAL) on HDFS. Now it survives a crash.</li>
+<li>Insert it into the <strong>MemStore</strong>, a sorted in-memory buffer (one per region and family). Now it is visible. Reply &quot;done&quot;.</li>
+<li>When the MemStore reaches about 128 MB, <strong>flush</strong> it to a new, sorted, immutable <strong>HFile</strong>.</li>
+</ol>
+<p>Nothing is ever edited in place, so writes are sequential and quick. This design is a <strong>log-structured merge tree</strong> (LSM). Compare the B-tree in lesson 07, which finds the right page and changes it.</p>
+<h3 id="the-read-path-and-the-price">The read path, and the price</h3>
+<p>The newest value might be in the MemStore or in <em>any</em> HFile, so a read merges them all. Three things keep it affordable: a <strong>block cache</strong> for hot data, an index inside each HFile, and <strong>Bloom filters</strong>, small structures that can say &quot;this row is definitely not in this file&quot;.</p>
+<p>A delete cannot remove anything from an immutable file. It writes a <strong>tombstone</strong>, a marker that hides older values. The space comes back only later.</p>
+<h3 id="compaction">Compaction</h3>
+<p><strong>Compaction</strong> merges HFiles into fewer.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Kind</th>
+<th>Does</th>
+<th>Cost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Minor</td>
+<td>Merges a few small files</td>
+<td>Modest, frequent</td>
+</tr>
+<tr>
+<td>Major</td>
+<td>Merges <em>all</em> files of a region's family; drops tombstones and expired cells</td>
+<td>Rewrites everything; heavy disk and network</td>
+</tr>
+</tbody>
+</table></div>
+<p>If flushes outrun compaction, files pile up. Past a limit (<code>hbase.hstore.blockingStoreFiles</code>, 16 by default in HBase 2), HBase <strong>makes writers wait</strong>. Compaction is a debt: it can be postponed but not avoided.</p>
+<h2 id="8-row-key-design-and-hotspotting">8. Row-key design and hotspotting</h2>
+<p>Because rows are sorted and each range lives on one server, <strong>the row key decides both your query and your load balance.</strong> They often pull in opposite directions: sequential keys scan beautifully and put every new write on one server. That is a <strong>hotspot</strong>. Adding machines does not help, because the last region is still one region.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Technique</th>
+<th>Key looks like</th>
+<th>Writes</th>
+<th>Cost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plain time</td>
+<td><code>20300115103000</code></td>
+<td>All on one region</td>
+<td>Never do this</td>
+</tr>
+<tr>
+<td><strong>Field promotion</strong></td>
+<td><code>customer42#20300115103000</code></td>
+<td>Spread by customer</td>
+<td>None, if you query by customer. Try first</td>
+</tr>
+<tr>
+<td><strong>Salting</strong></td>
+<td><code>3#20300115103000</code>, prefix = hash(key) mod 8</td>
+<td>Spread over 8</td>
+<td>A time scan becomes 8 scans, merged by you</td>
+</tr>
+<tr>
+<td><strong>Hashing</strong></td>
+<td><code>md5(customer)#…</code></td>
+<td>Evenly spread</td>
+<td>No range scans across customers</td>
+</tr>
+<tr>
+<td><strong>Reversing</strong></td>
+<td><code>24remotsuc#…</code> (or id <code>000124</code> → <code>421000</code>)</td>
+<td>Spread, if the <em>last</em> digits vary</td>
+<td>No range scans on the original</td>
+</tr>
+<tr>
+<td><strong>Reversed time</strong></td>
+<td><code>customer42#(MAX − timestamp)</code></td>
+<td>Same as without</td>
+<td>None: newest rows come first</td>
+</tr>
+</tbody>
+</table></div>
+<p>Prefer a hash-based salt to a random one. With a random salt, even reading one known row needs 8 tries.</p>
+<p>For the page views, a good key is:</p>
+<pre><code class="language-text">hash4(customer_id) # customer_id # (MAX_LONG − timestamp) # event_id
+
+e.g.  9f3a#42#9223370...#e881
+</code></pre>
+<p>The hash prefix spreads customers. The customer id makes each one's rows contiguous. Reversed time makes &quot;latest 50&quot; a scan of 50 rows. The event id keeps two events in the same millisecond apart.</p>
+<p>Two more tips. <strong>Pre-split</strong> a new table into several regions, or the first load hits a single one. And keep keys and family names <strong>short</strong>: they are stored again with every cell (block encoding compresses much of this).</p>
+<blockquote class="trap">
+<p><strong>Trap: salting cannot fix one hot row.</strong>
+If a single celebrity product takes 30% of the writes, all of them still go to one key, so one region. Split the row itself (<code>p7#0</code> … <code>p7#15</code>, added up when read), or buffer the counts first.</p>
+</blockquote>
+<h2 id="9-hbase-bigtable-and-cassandra">9. HBase, Bigtable and Cassandra</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>HBase</th>
+<th>Bigtable</th>
+<th>Cassandra</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Run by</td>
+<td>You (Hadoop stack)</td>
+<td>Google Cloud</td>
+<td>You, or a managed service</td>
+</tr>
+<tr>
+<td>Who takes a write</td>
+<td>The one server owning the region</td>
+<td>The one node owning the tablet</td>
+<td>Any node; copies go to all replicas</td>
+</tr>
+<tr>
+<td>Consistency</td>
+<td>Strong per row</td>
+<td>Strong per row in one cluster; eventual between clusters by default</td>
+<td>Your choice per query</td>
+</tr>
+<tr>
+<td>Data placed by</td>
+<td>Sorted row key</td>
+<td>Sorted row key</td>
+<td>Hash of the partition key; sorted <em>inside</em> a partition</td>
+</tr>
+<tr>
+<td>Scan a range of all keys</td>
+<td>Yes</td>
+<td>Yes</td>
+<td>No, only within a partition</td>
+</tr>
+<tr>
+<td>When a node dies</td>
+<td>Its regions pause briefly</td>
+<td>Tablets move quickly; data is elsewhere</td>
+<td>Other replicas carry on</td>
+</tr>
+<tr>
+<td>Moving parts</td>
+<td>HMaster, ZooKeeper, HDFS</td>
+<td>None you can see</td>
+<td>One kind of node</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Bigtable</strong> is the design HBase copied, and an HBase-compatible client exists, so row-key thinking carries over directly. Because its nodes hold no data, adding one is quick.</p>
+<p><strong>Cassandra</strong> has no leader. With 3 replicas, writing and reading at <code>QUORUM</code> means 2 of 3 each time, and since 2 + 2 &gt; 3, every read overlaps the latest acknowledged write. Choose <code>ONE</code> and you get speed and stale reads. Conflicts are settled by <em>last write wins</em>, so clock differences matter. Its version of the hotspot is the <strong>oversized partition</strong>.</p>
+<p>Choose HBase for strong consistency and scans beside an existing Hadoop stack; Bigtable for the same without operating it; Cassandra when staying writable during failures, or in several regions, matters most.</p>
+<h2 id="10-where-it-bites">10. Where it bites</h2>
+<h3 id="worked-example-a-the-array-that-never-stopped-growing">Worked example A: the array that never stopped growing</h3>
+<p>Each product document embeds all its reviews. It is lovely in testing. A year later the most popular mug has 40,000 of them. Every page load reads megabytes to show ten reviews. Every new review makes MongoDB rewrite the document and update the multikey index. Finally a write fails: documents are limited to <strong>16 MB</strong>. The best-selling product is the one that breaks.</p>
+<p><strong>Fix:</strong> move reviews to their own collection, indexed on <code>{product_id, created_at}</code>, and keep the latest ten embedded, using <code>$push</code> with <code>$slice</code>. <strong>An array with no natural limit does not belong inside a document.</strong></p>
+<h3 id="worked-example-b-the-missing-index">Worked example B: the missing index</h3>
+<p>A release adds a &quot;gift orders&quot; page, filtering on <code>gift: true</code>. It takes 20 ms in staging. In production the collection has 30 million orders, and the query is a <code>COLLSCAN</code>. Each one drags cold documents through the cache and pushes out the hot ones, so <em>every other query</em> slows too. CPU and disk saturate. It looks like a traffic spike.</p>
+<p><strong>Diagnose:</strong> <code>db.currentOp()</code> shows many long operations with <code>planSummary: COLLSCAN</code>. <strong>Fix:</strong> kill them, switch the page off, build an index (a partial one suits a rare flag), and switch it on again. <strong>Prevent:</strong> create indexes <em>before</em> the code ships, set <code>maxTimeMS</code> on queries, and check the examined-to-returned ratio in review.</p>
+<h3 id="worked-example-c-the-hot-region">Worked example C: the hot region</h3>
+<p>The page-view table uses the timestamp as its key. At launch, with ten RegionServers, throughput is fine. On a sale day, writes stall. The team adds ten servers; nothing changes. The dashboard shows one server at 100% and nineteen idle, because all new rows sort last.</p>
+<p><strong>Fix:</strong> a new table with the key from section 8, pre-split. Write to both, backfill, switch reads. <strong>The clue to remember: adding machines did not help, so the work was not being divided.</strong></p>
+<h3 id="worked-example-d-the-compaction-storm">Worked example D: the compaction storm</h3>
+<p>Automatic major compactions are left on their default weekly timer. The tables were all loaded on the same evening, so most come due together. Disks and network saturate, the block cache loses its hot data, and reads crawl. Meanwhile flushes keep adding files, some regions reach the blocking limit, and writers stop.</p>
+<p>Someone restarts the slow servers. Now regions move, new hosts must read their files over the network, and it gets <em>worse</em>.</p>
+<p><strong>Fix:</strong> let it finish, or throttle it; do not restart. Afterwards, run major compactions region by region in quiet hours, and alert on <strong>compaction queue length</strong> and <strong>files per store</strong>, the early warnings.</p>
+<h3 id="worked-example-e-the-namenode-that-could-not-come-back">Worked example E: the NameNode that could not come back</h3>
+<p>The standby NameNode died weeks ago, and its alert went to an unread mailbox. Nothing seemed wrong. But the standby also makes <strong>checkpoints</strong>, compact snapshots of the file list. Without it, the log of edits has grown enormous.</p>
+<p>Then the active one is restarted for a routine patch. It must load the old snapshot, replay weeks of edits, and wait in <strong>safe mode</strong> until DataNodes report enough of their blocks. A liveness check sees no answer, decides it is dead and restarts it, from the beginning, again and again. HBase cannot write its log, so RegionServers shut themselves down.</p>
+<p><strong>Fix:</strong> disable the check, let it finish once, confirm with <code>hdfs dfsadmin -safemode get</code>, then bring HBase up. Do not force safe mode off to hurry it: blocks that have merely not reported yet will look missing. <strong>Prevent:</strong> alert on the standby and on checkpoint age, use a start-up probe, and practise failover. <strong>Redundancy that has silently failed is not redundancy.</strong></p>
+<h2 id="11-practice">11. Practice</h2>
+<p><strong>Q1.</strong> A <code>messages</code> collection is queried as &quot;unread messages for user U since date D, newest first&quot;. Propose an index, and say what explain should show.</p>
+<details><summary>Answer</summary>
+<p><code>{ user_id: 1, read: 1, created_at: -1 }</code>. Two equality fields, then <code>created_at</code>, which serves as both sort and range, so it ends the index. Explain should show <code>IXSCAN</code> then <code>FETCH</code>, no <code>SORT</code>, and keys examined about equal to results returned. If most messages are read, a partial index on <code>read: false</code> is much smaller.</p>
+</details>
+<p><strong>Q2.</strong> A three-member MongoDB set is spread over two data centres: two members in X, one in Y. X loses power. What happens? Would a fourth member in Y help?</p>
+<details><summary>Answer</summary>
+<p>Y has one vote of three, not a majority, so it stays secondary: no writes, though reads that allow a secondary still work. A fourth member in Y makes it two of four, still not a majority (three), so it does not help. You need a third location holding one vote, so that losing any one site leaves a majority.</p>
+</details>
+<p><strong>Q3.</strong> You store sensor readings in HBase and must answer (a) &quot;latest 100 readings for sensor S&quot; and (b) &quot;all readings from all sensors in the last minute&quot;. Design the key.</p>
+<details><summary>Answer</summary>
+<p>One key cannot serve both well. For (a): <code>hash(sensor)#sensor#reversed_time</code>. For (b), a second table keyed <code>salt#time#sensor</code>, with, say, 16 salts, read by 16 parallel scans. Storing the data twice is normal here. The two writes are not atomic, so have one pipeline write both, idempotently. If (b) is really for live dashboards, a stream (lesson 11) may be better than a second table.</p>
+</details>
+<p><strong>Q4.</strong> You delete 80% of the rows in an HBase table. Disk use does not fall, and scans get <em>slower</em>. Why?</p>
+<details><summary>Answer</summary>
+<p>Deletes write tombstones. The old cells stay in immutable HFiles, and scans must read both and discard them. A major compaction removes both; run it at a quiet time. If data always expires by age, set a TTL on the column family instead: no tombstones are written, and whole expired files can simply be dropped.</p>
+</details>
+<p><strong>Q5.</strong> A service writes with <code>w: 1</code>, gets &quot;ok&quot;, and the primary crashes a moment later. The order is missing, but the confirmation email was sent. Explain.</p>
+<details><summary>Answer</summary>
+<p>Only the primary had the write. The new primary never received it, and when the old one rejoins, it rolls that write back to match. <code>w: &quot;majority&quot;</code> prevents it. Send the email only after that acknowledgement.</p>
+</details>
+<h2 id="12-cheat-sheet">12. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Likely cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>MongoDB slow everywhere at once</td>
+<td>One bad query flooding the cache</td>
+<td><code>db.currentOp()</code>; look for <code>COLLSCAN</code></td>
+</tr>
+<tr>
+<td>Query slow only for big customers</td>
+<td>Index does not match the sort</td>
+<td><code>SORT</code> stage in explain</td>
+</tr>
+<tr>
+<td>Sharded query slow, shards idle</td>
+<td>No shard key in the filter</td>
+<td><code>SHARD_MERGE</code> listing every shard</td>
+</tr>
+<tr>
+<td>One shard full, others empty</td>
+<td>Poor shard key</td>
+<td><code>db.orders.getShardDistribution()</code></td>
+</tr>
+<tr>
+<td>Saved data missing after failover</td>
+<td><code>w: 1</code></td>
+<td>Write concern in the connection string</td>
+</tr>
+<tr>
+<td>Adding HBase servers does not help</td>
+<td>Hot region</td>
+<td>Requests per region in the web UI</td>
+</tr>
+<tr>
+<td>HBase writes pause</td>
+<td>Too many HFiles, or MemStore full</td>
+<td>Compaction queue; files per store</td>
+</tr>
+<tr>
+<td>HBase reads slow after a restart</td>
+<td>Cold cache; files no longer local</td>
+<td>Cache hit ratio; locality percentage</td>
+</tr>
+<tr>
+<td>HBase down, its processes look healthy</td>
+<td>HDFS in safe mode or ZooKeeper lost</td>
+<td>Check the layer below first</td>
+</tr>
+</tbody>
+</table></div>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>You want to…</th>
+<th>Command</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>See why a query is slow</td>
+<td><code>db.c.find(q).explain(&quot;executionStats&quot;)</code></td>
+</tr>
+<tr>
+<td>Log slow queries</td>
+<td><code>db.setProfilingLevel(1, { slowms: 100 })</code></td>
+</tr>
+<tr>
+<td>Check replica set health and lag</td>
+<td><code>rs.status()</code> · <code>rs.printSecondaryReplicationInfo()</code></td>
+</tr>
+<tr>
+<td>See the oplog window</td>
+<td><code>rs.printReplicationInfo()</code></td>
+</tr>
+<tr>
+<td>Find unused indexes</td>
+<td><code>db.c.aggregate([{ $indexStats: {} }])</code></td>
+</tr>
+<tr>
+<td>See regions per server</td>
+<td><code>status 'detailed'</code> in <code>hbase shell</code></td>
+</tr>
+<tr>
+<td>Read a few rows</td>
+<td><code>scan 't', { STARTROW =&gt; 'a', LIMIT =&gt; 5 }</code> in <code>hbase shell</code></td>
+</tr>
+<tr>
+<td>Check HBase consistency</td>
+<td><code>hbase hbck</code> (report only)</td>
+</tr>
+<tr>
+<td>Check HDFS health</td>
+<td><code>hdfs dfsadmin -report</code> · <code>hdfs fsck /</code></td>
+</tr>
+<tr>
+<td>Which NameNode is active?</td>
+<td><code>hdfs haadmin -getAllServiceState</code></td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="08-caches-redis-aerospike.html"><small>Previous</small>Caches and key-value stores (Redis and Aerospike)</a><a class="nx" href="10-search-solr.html"><small>Next</small>Search engines (Solr)</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-data-that-is-read-together-lives-together">1. The one idea: data that is read together lives together</a></li><li><a href="#2-choosing-a-store-by-access-pattern">2. Choosing a store by access pattern</a></li><li><a href="#3-the-document-model-embed-or-reference">3. The document model: embed or reference</a></li><li><a href="#4-indexes-in-mongodb-esr-and-explain">4. Indexes in MongoDB: ESR and explain</a></li><li><a href="#5-replica-sets-elections-write-concern-read-preference">5. Replica sets: elections, write concern, read preference</a></li><li><a href="#6-sharding-and-choosing-the-shard-key">6. Sharding and choosing the shard key</a></li><li><a href="#7-the-wide-column-model-hbase-from-the-inside">7. The wide-column model: HBase from the inside</a></li><li><a href="#8-row-key-design-and-hotspotting">8. Row-key design and hotspotting</a></li><li><a href="#9-hbase-bigtable-and-cassandra">9. HBase, Bigtable and Cassandra</a></li><li><a href="#10-where-it-bites">10. Where it bites</a></li><li><a href="#11-practice">11. Practice</a></li><li><a href="#12-cheat-sheet">12. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

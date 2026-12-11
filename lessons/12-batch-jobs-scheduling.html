@@ -1,0 +1,458 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Batch jobs and scheduling · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html" aria-current=page><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 12 of 16 · about 20 min</p><h1 id="batch-jobs-and-scheduling">Batch jobs and scheduling</h1>
+<p>A scheduler promises less than you think. It will <em>try</em> to start your job at about the right time. It does not promise to start it exactly once, to finish it, or to tell you. The habit to take away: before a job goes live, ask <strong>&quot;what happens if this runs twice, at the same time?&quot;</strong> and <strong>&quot;what happens if it does not run at all?&quot;</strong></p>
+<p>All the examples use an invented online shop. Names and numbers are illustrative.</p>
+<h2 id="1-the-one-idea-every-job-runs-twice-eventually">1. The one idea: every job runs twice eventually</h2>
+<p>You have written a script and perhaps put it in a crontab. <a href="03-kubernetes.html">Kubernetes</a> and <a href="11-kafka.html">Kafka</a> help but are not required.</p>
+<p>A web request has a person waiting. If it fails, they notice. A batch job has nobody. It runs at 5 a.m., and the first sign of trouble may be a complaint three weeks later. So a job has to be correct under conditions you will not be there to see. There are four:</p>
+<ul>
+<li><strong>Twice in a row</strong>: a retry after a failure, or after something that <em>looked</em> like a failure.</li>
+<li><strong>Twice at once</strong>: the last run is still going, or two machines both think it is their turn.</li>
+<li><strong>Half way</strong>: it dies after item 4,000 of 10,000.</li>
+<li><strong>Not at all</strong>: the scheduler was down, the job was suspended, or it was deleted in a migration.</li>
+</ul>
+<p>The instinct is to make the scheduler more reliable. That helps, and can never be enough: &quot;did it finish?&quot; cannot always be answered with certainty across a network. Put the guarantee in the <em>work</em> instead.</p>
+<blockquote class="rule">
+<p><strong>Rule: schedule at least once, take effect at most once.</strong>
+Let the scheduler start the job as often as it likes. Make each unit of work recognise that it has already been done. Then a duplicate run costs a few seconds and not somebody's money.</p>
+</blockquote>
+<h2 id="2-cron-syntax-and-time-zones">2. Cron syntax and time zones</h2>
+<pre><code class="language-text">┌──────── minute (0–59)
+│  ┌───── hour (0–23)
+│  │  ┌── day of month (1–31)
+│  │  │  ┌─ month (1–12)
+│  │  │  │  ┌ day of week (0–6, Sunday = 0)
+30 23 *  *  *      23:30 every day. In which zone? See below
+</code></pre>
+<p><code>*/5</code> means every 5, <code>1-15</code> is a range, <code>1,16</code> is a list. Spring's version has <strong>six</strong> fields, with seconds first: <code>0 0 9 * * ?</code> is 09:00:00. Pasting one kind into the other shifts every field by one.</p>
+<p><code>*/N</code> restarts at each boundary. <code>*/7</code> in the minute field fires at :56 and then at :00, four minutes later. Only divisors of 60 give even spacing.</p>
+<blockquote class="trap">
+<p><strong>Trap: day-of-month and day-of-week are ORed.</strong>
+<code>0 23 8-14 * 2</code> reads like &quot;the second Tuesday of the month&quot;. But when <em>both</em> fields are restricted, cron fires if <em>either</em> matches: every day from the 8th to the 14th, <strong>plus</strong> every Tuesday. That is around ten runs a month. To get a real second Tuesday, schedule <code>8-14</code> and test the weekday inside the script.</p>
+</blockquote>
+<h3 id="utc-local-time-and-the-day-that-moves">UTC, local time and the day that moves</h3>
+<p>Kubernetes evaluates schedules in the controller's time zone, normally <strong>UTC</strong>, unless you set <code>spec.timeZone</code>. A server's crontab uses the server's zone. Suppose the shop is in Tokyo (UTC+9, no daylight saving). The arithmetic is simple, and the <em>date</em> is what catches people:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Schedule</th>
+<th><code>timeZone</code></th>
+<th>In Tokyo</th>
+<th>Note</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0 20 * * *</code></td>
+<td>not set</td>
+<td>05:00, <strong>the next day</strong></td>
+<td>&quot;Today&quot; inside the job depends on the application's own zone, not the schedule's</td>
+</tr>
+<tr>
+<td><code>1 15 * * *</code></td>
+<td>not set</td>
+<td>00:01, the next day</td>
+<td>One minute past midnight, local time, disguised as 15:01</td>
+</tr>
+<tr>
+<td><code>0 0 * * *</code></td>
+<td>not set</td>
+<td>09:00</td>
+<td>Copied from a server whose crontab said &quot;midnight&quot;. Moving a line between schedulers with different zones moves the job</td>
+</tr>
+<tr>
+<td><code>0 11 * * *</code></td>
+<td><code>Asia/Tokyo</code></td>
+<td>11:00</td>
+<td>Says what it means. <strong>Copy this one</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>Always set the zone. In places with daylight saving, also avoid scheduling between 01:00 and 03:00 local time: on one night a year that hour happens twice, and on another it does not happen.</p>
+<p>Think about <em>when</em>, too. People pick :00 and :30, so everything piles on to the same databases at the same moment. Choosing :07 or :41 costs nothing.</p>
+<h2 id="3-three-places-to-schedule">3. Three places to schedule</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>Crontab on a VM</th>
+<th>In-app (Spring <code>@Scheduled</code>)</th>
+<th>Kubernetes CronJob</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>How many run?</td>
+<td>One per VM</td>
+<td>One per replica</td>
+<td>One Job per tick, usually</td>
+</tr>
+<tr>
+<td>If the host dies</td>
+<td>Jobs stop, silently</td>
+<td>Other replicas continue</td>
+<td>Rescheduled elsewhere</td>
+</tr>
+<tr>
+<td>Pause without a deploy</td>
+<td>Edit the crontab</td>
+<td>No, unless you built a flag</td>
+<td><code>suspend: true</code></td>
+</tr>
+<tr>
+<td>History</td>
+<td>A log file, if you remembered</td>
+<td>Application logs</td>
+<td>Jobs, events, exit codes</td>
+</tr>
+<tr>
+<td>Version control</td>
+<td>Rarely</td>
+<td>With the code</td>
+<td>YAML in git</td>
+</tr>
+<tr>
+<td>Best for</td>
+<td>Host maintenance</td>
+<td>Refreshing <em>this process's</em> cache</td>
+<td>Business work</td>
+</tr>
+</tbody>
+</table></div>
+<p>Many systems pass through all three in that order. A crontab full of <code>curl localhost/…</code> lines becomes a set of annotated methods, and then, when the application gets a second replica and everything runs twice, those methods become HTTP endpoints called by CronJobs. If you go through this, remove each old stage as you leave it. A forgotten crontab still calling the endpoint is a second scheduler.</p>
+<p>Two details about <code>@Scheduled</code> are worth knowing. <code>fixedRate</code> counts from start to start; <code>fixedDelay</code> counts from end to start, which is safer for slow work. And Spring's default scheduler has <strong>one thread</strong>, so one slow task delays every other scheduled task in that process.</p>
+<p>The right use of <code>@Scheduled</code> is easy to recognise: reloading an in-memory cache every 15 minutes. Every replica <em>should</em> do that, because each has its own cache. If the work touches shared state, it belongs somewhere else.</p>
+<blockquote class="trap">
+<p><strong>Trap: you cannot suspend <code>@Scheduled</code> from outside.</strong>
+During a migration, two copies of a system may run at once. Every CronJob can be suspended on one side with one line of YAML. In-app schedulers simply start on both. If business work has to be pausable, do not bury it in the application.</p>
+</blockquote>
+<h2 id="4-the-kubernetes-cronjob-knob-by-knob">4. The Kubernetes CronJob, knob by knob</h2>
+<p>Three objects are involved: the <strong>CronJob</strong> makes a <strong>Job</strong> at each tick, and the Job makes <strong>Pods</strong> until one succeeds. &quot;Until one succeeds&quot; is the dangerous part.</p>
+<figure><img src="../images/lesson-12-1.svg" alt="CronJob creates a Job per tick; the Job creates a pod, and a second pod if the first dies; each pod calls the same HTTP endpoint" /><figcaption>Killing the client does not stop the server. The pod was only the messenger; the work it had asked for carried on.</figcaption></figure>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Default</th>
+<th>What it does</th>
+<th>For money work</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>concurrencyPolicy</code></td>
+<td><code>Allow</code></td>
+<td>What to do if the last <em>Job</em> is still running: start anyway, skip (<code>Forbid</code>) or kill it (<code>Replace</code>)</td>
+<td><code>Forbid</code></td>
+</tr>
+<tr>
+<td><code>backoffLimit</code></td>
+<td><strong>6</strong></td>
+<td>How many times to retry a failed pod <em>inside</em> one Job</td>
+<td><code>0</code></td>
+</tr>
+<tr>
+<td><code>restartPolicy</code></td>
+<td>must be set</td>
+<td><code>OnFailure</code> restarts the container in place; <code>Never</code> makes a new pod</td>
+<td><code>Never</code></td>
+</tr>
+<tr>
+<td><code>startingDeadlineSeconds</code></td>
+<td>none</td>
+<td>If a tick was missed, how late may it still start?</td>
+<td>Set it; it also prevents a surprise run on unsuspend</td>
+</tr>
+<tr>
+<td><code>activeDeadlineSeconds</code></td>
+<td>none</td>
+<td>Kill the Job after this long</td>
+<td>Longer than the worst real run</td>
+</tr>
+<tr>
+<td><code>suspend</code></td>
+<td>false</td>
+<td>Stop creating Jobs</td>
+<td>The pause button</td>
+</tr>
+<tr>
+<td><code>timeZone</code></td>
+<td>controller's</td>
+<td>Zone for <code>schedule</code></td>
+<td>Always set</td>
+</tr>
+</tbody>
+</table></div>
+<p>Note that <code>Forbid</code> and <code>backoffLimit</code> guard <em>different doors</em>. <code>Forbid</code> stops a new tick from overlapping an old one. It does nothing about retries within one Job. You need both, and even together they are not a guarantee: the Kubernetes documentation says plainly that a CronJob may occasionally create two Jobs, or none.</p>
+<p>A cautious starting point:</p>
+<pre><code class="language-yaml"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">batch/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CronJob</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">monthly-store-credit</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">schedule</span><span class="p">:</span><span class="w"> </span><span class="s">"7</span><span class="nv"> </span><span class="s">5</span><span class="nv"> </span><span class="s">*</span><span class="nv"> </span><span class="s">*</span><span class="nv"> </span><span class="s">*"</span>
+<span class="w">  </span><span class="nt">timeZone</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Asia/Tokyo</span>
+<span class="w">  </span><span class="nt">concurrencyPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Forbid</span>
+<span class="w">  </span><span class="nt">startingDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">600</span>
+<span class="w">  </span><span class="nt">jobTemplate</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">backoffLimit</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span>
+<span class="w">      </span><span class="nt">activeDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10800</span>
+<span class="w">      </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">annotations</span><span class="p">:</span>
+<span class="w">            </span><span class="c1"># ask the autoscaler not to remove this pod's node mid-run</span>
+<span class="w">            </span><span class="nt">cluster-autoscaler.kubernetes.io/safe-to-evict</span><span class="p">:</span><span class="w"> </span><span class="s">"false"</span>
+<span class="w">        </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">restartPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Never</span>
+<span class="w">          </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">run</span>
+<span class="w">              </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">registry.example.com/shop-jobs:3f9c2ab</span>
+<span class="w">              </span><span class="nt">command</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"/app/run-job"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"monthly-store-credit"</span><span class="p p-Indicator">]</span>
+</code></pre>
+<blockquote class="trap">
+<p><strong>Trap: a job that cannot fail.</strong>
+A common body for a &quot;call this URL&quot; job:</p>
+<pre><code class="language-bash"><span class="nb">echo</span><span class="w"> </span><span class="s2">"Starting job"</span>
+curl<span class="w"> </span>-v<span class="w"> </span>http://shop-api.example.com/jobs/nightly
+<span class="nb">echo</span><span class="w"> </span><span class="s2">"Job completed at </span><span class="k">$(</span>date<span class="k">)</span><span class="s2">"</span><span class="w">     </span><span class="c1"># always the last command, always exit 0</span>
+</code></pre>
+<p>The script's exit code is that of its <em>last</em> command, the <code>echo</code>. And <code>curl</code> without <code>--fail</code> returns 0 even for an HTTP 500. So Kubernetes records <strong>Complete</strong> whether the job worked, crashed or never reached the server, and no alert on failed Jobs can ever fire. Use <code>set -e</code> and <code>curl --fail --max-time</code>, have the endpoint return an error status, and choose the retry limit on purpose.</p>
+</blockquote>
+<p>That trap has a subtle consequence. If the script can never fail, the main thing left that can trigger a retry is the pod itself being destroyed, which is exactly the case where the work may still be running on the server.</p>
+<h2 id="5-n-replicas-locks-and-leaders">5. N replicas: locks and leaders</h2>
+<p>If the same code runs in five places, something must choose. There are four common answers:</p>
+<ul>
+<li><strong>Choose by name.</strong> &quot;Only if my hostname is <code>app-3</code>.&quot; Simple, until that host is renamed or retired, and then the job stops for ever without an error.</li>
+<li><strong>Leader election.</strong> Replicas compete for a lease, in ZooKeeper, etcd or a Kubernetes <code>Lease</code>. The winner renews it.</li>
+<li><strong>A distributed lock.</strong> Every replica tries to take a named lock; one wins. <strong>ShedLock</strong> packages this for Spring: a database row per job name with a <code>lock_until</code> time.</li>
+<li><strong>Claim each item.</strong> All replicas work, and each item can be claimed only once. This scales; the others do not.</li>
+</ul>
+<h3 id="a-correct-redis-lock-and-three-that-are-not">A correct Redis lock, and three that are not</h3>
+<pre><code class="language-text">SET lock:job &lt;unique token&gt; NX EX 21600         atomic: only if absent, with an expiry
+… work …
+if GET lock:job == &lt;my token&gt; then DEL lock:job   release only your own (as one Lua script)
+</code></pre>
+<p>Each part matters. <code>NX</code> makes it exclusive. <code>EX</code> frees it if you crash. The token stops you releasing a lock that expired and now belongs to someone else. Can you see what is wrong with these before reading the last column?</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Attempt</th>
+<th>What it does</th>
+<th>Why it is not a lock</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Set membership</td>
+<td><code>SADD lock &lt;thread name&gt;</code>, success if it returns 1</td>
+<td>A set accepts many members. Two threads have different names, so both get 1. Both &quot;hold&quot; the lock</td>
+</tr>
+<tr>
+<td>Thread id as token</td>
+<td><code>SETNX lock &lt;thread id&gt;</code></td>
+<td>Thread 42 exists in <em>every</em> pod. Two pods can each see &quot;their&quot; token</td>
+</tr>
+<tr>
+<td>Expire regardless</td>
+<td><code>SETNX</code>, then always <code>EXPIRE</code></td>
+<td>The <em>loser</em> also runs <code>EXPIRE</code>, so retries keep extending a dead owner's lock</td>
+</tr>
+</tbody>
+</table></div>
+<p>Even a correct lock has a limit. If your process pauses for longer than the expiry, the lock lapses and another takes it while you still believe you own it. So <strong>a lock reduces duplicates; it does not make the work idempotent.</strong> Also decide what happens when Redis is down. For a payment, &quot;cannot get the lock&quot; must mean <em>do not run</em>. That is called failing closed.</p>
+<h2 id="6-idempotency-run-markers-and-time-windows">6. Idempotency, run markers and time windows</h2>
+<h3 id="idempotency-keys">Idempotency keys</h3>
+<p>Give each unit of work a name that is <em>the same every time you attempt it</em>, and have the receiver refuse a repeat:</p>
+<pre><code class="language-text">good:  subscription-8091:2030-05   this subscription, this billing period
+bad:   random UUID per attempt     every retry looks new
+bad:   subscription-8091           same every month: blocks next month's legitimate charge
+</code></pre>
+<p>The test: <em>two attempts at the same intention share a key; two different intentions do not.</em> Enforce it with a unique constraint where the money is recorded, so that no caller can get around it.</p>
+<h3 id="run-markers">Run markers</h3>
+<p>A marker records &quot;I have handled this&quot;. There are two styles, and the difference matters:</p>
+<ul>
+<li><strong>Event marker</strong>: &quot;this job touched this row.&quot; Simple, but it never goes out of date by itself. Worked example B shows one that turned into a permanent exclusion.</li>
+<li><strong>State check</strong>: &quot;does this row <em>need</em> work right now?&quot; If the job asks &quot;does this site have a valid certificate?&quot;, then running it twice is harmless, because after the first run the answer is yes.</li>
+</ul>
+<p>Prefer state checks. If you need a marker, include the period in it: <code>renewed:2030-05</code>.</p>
+<h3 id="time-windows">Time windows</h3>
+<p>Jobs often process &quot;everything since X&quot;. Three rules:</p>
+<ol>
+<li><strong>For selecting work, fix the window once.</strong> Take it from the <em>scheduled</em> time, not the actual time. Then a run that starts two hours late covers the same data, and can be repeated for any day.</li>
+<li><strong>For checking whether work is already done, always look at now.</strong> A check frozen at the start of the run cannot see what others did since. Worked example A is exactly this.</li>
+<li><strong>Make windows overlap or store a watermark.</strong> &quot;The last hour, every hour&quot; loses data whenever a run is late. Either remember where you stopped, or look back further than you need and rely on idempotency.</li>
+</ol>
+<h2 id="7-big-jobs-chunks-queues-and-caps">7. Big jobs: chunks, queues and caps</h2>
+<h3 id="do-not-hold-a-request-open-for-an-hour">Do not hold a request open for an hour</h3>
+<p>A CronJob that makes one HTTP request and waits is fragile. Throughout a long run, a node removal, proxy timeout or network blip can break the connection, and the caller cannot tell what happened. Better: the endpoint records a run, returns <code>202 Accepted</code> and an id, and works in the background. The caller polls.</p>
+<h3 id="chunk-by-something-natural">Chunk by something natural</h3>
+<p>Suppose the shop needs a two-year sales report across hundreds of branches. Asked for in one request, it fails after several minutes with a misleading &quot;no data&quot;. Asked for <strong>one month at a time</strong>, each piece takes under a minute. Chunks give you progress, cheap retries and bounded memory.</p>
+<p>Then comes the obvious improvement, running the months in parallel, and the dates come out scrambled. The code shares one static Java <code>SimpleDateFormat</code>, which is not thread-safe, so parallel requests corrupt each other. (<code>DateTimeFormatter</code> is safe.) <strong>Sequential chunking is nearly always safe. Parallel chunking needs thread-safe code and idempotent chunks.</strong> Run in sequence until you need otherwise.</p>
+<p>And check the result. A report can return &quot;success&quot; with no rows in it. A job should count its output and treat zero as suspicious.</p>
+<h3 id="queue-tables-and-daily-caps">Queue tables and daily caps</h3>
+<p>Suppose the shop imports 12,000 newsletter sign-ups, and all 12,000 welcome emails go out at once. The mail provider decides the shop is a spammer and blocks it for a day, order confirmations included. The fix is a pattern worth copying:</p>
+<ul>
+<li><strong>Separate deciding from doing.</strong> The upload only inserts <code>PENDING</code> rows. Nothing is sent.</li>
+<li><strong>One paced worker.</strong> A daily CronJob sends at most 800. The rest wait.</li>
+<li><strong>The count lives in the database.</strong> &quot;How many sent today?&quot; is a query, not a variable, so a second run the same day cannot exceed the cap.</li>
+<li><strong>Check again at the moment of sending.</strong> If the customer unsubscribed while waiting, the row becomes <code>SKIPPED</code>.</li>
+<li><strong>Bounded failure.</strong> Three attempts per row, and the run stops after 20 failures in a row instead of burning through the queue.</li>
+<li><strong>A kill switch</strong>, off by default.</li>
+<li><strong>Keyset paging</strong>: fetch <code>id &gt; last_id ORDER BY id LIMIT 100</code>, which stays fast and does not skip rows as they change.</li>
+</ul>
+<p>Do the sum before you choose a cap: 12,000 ÷ 800 is 15 days. Also see the gap that remains. If the process dies after sending and before saving <code>SENT</code>, that email goes out twice. For an email that is acceptable. For a payment it would not be.</p>
+<h3 id="workers-that-poll">Workers that poll</h3>
+<p>The other common shape is a worker that asks &quot;anything new?&quot; every few seconds. With several workers, the question and the claim must be <em>one</em> atomic step:</p>
+<pre><code class="language-sql"><span class="c1">-- wrong: two workers can both read row 7 before either updates it</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">jobs</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">status</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'NEW'</span><span class="p">;</span>
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">jobs</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">status</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'IN_PROGRESS'</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">7</span><span class="p">;</span>
+
+<span class="c1">-- right: 1 row changed means it is mine; 0 rows means someone else has it</span>
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">jobs</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">status</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'IN_PROGRESS'</span><span class="p">,</span><span class="w"> </span><span class="k">owner</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'pod-3'</span><span class="p">,</span><span class="w"> </span><span class="n">claimed_at</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">NOW</span><span class="p">()</span>
+<span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">7</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">status</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'NEW'</span><span class="p">;</span>
+
+<span class="c1">-- also right (MySQL 8+, Postgres), inside a transaction</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">jobs</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">status</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'NEW'</span><span class="w"> </span><span class="k">LIMIT</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="k">FOR</span><span class="w"> </span><span class="k">UPDATE</span><span class="w"> </span><span class="n">SKIP</span><span class="w"> </span><span class="n">LOCKED</span><span class="p">;</span>
+</code></pre>
+<p>Add a lease: if <code>claimed_at</code> is too old, the owner probably died, so another worker may take it. Without one, a crash leaves the item stuck. With one that is too short, two workers do the same item.</p>
+<h2 id="8-where-it-bites">8. Where it bites</h2>
+<h3 id="worked-example-a-store-credit-granted-twice">Worked example A: store credit granted twice</h3>
+<p><strong>Symptom:</strong> about half of the shop's members receive their monthly store credit twice.</p>
+<ol>
+<li><strong>05:00.</strong> The CronJob's pod calls the &quot;grant monthly credit&quot; endpoint. The application starts looping through members, a job of about an hour.</li>
+<li><strong>05:10.</strong> The autoscaler removes the pod's machine. The connection drops. <em>The application does not notice, and keeps going.</em></li>
+<li><strong>05:12.</strong> No <code>backoffLimit</code> was set, so Kubernetes retries with a new pod. A second loop begins beside the first.</li>
+<li><strong>The safety check fails.</strong> Each loop starts by loading the list of members who already have this month's credit, and trusts that copy for the next hour. Everyone run 1 credits after 05:12 is missing from run 2's copy.</li>
+<li><strong>The last defence is missing.</strong> Nothing in the database forbids two credits for one member in one month.</li>
+</ol>
+<p>Several things had to go wrong together, and fixing almost any one would have prevented it:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Layer</th>
+<th>Fix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CronJob</td>
+<td><code>Forbid</code>, <code>backoffLimit: 0</code>, do not evict this pod</td>
+</tr>
+<tr>
+<td>Run lock</td>
+<td>Redis, long expiry, unique token; if Redis is down, do not run</td>
+</tr>
+<tr>
+<td>Each item</td>
+<td>Its own lock around check-then-credit</td>
+</tr>
+<tr>
+<td>Check</td>
+<td>&quot;Already done?&quot; is asked per item, against the database as it is now</td>
+</tr>
+<tr>
+<td>Database</td>
+<td>Unique constraint on (member, month)</td>
+</tr>
+</tbody>
+</table></div>
+<p>The last is the strongest, because it protects against <em>every</em> caller.</p>
+<h3 id="worked-example-b-the-marker-that-said-never-again">Worked example B: the marker that said &quot;never again&quot;</h3>
+<p><strong>Symptom:</strong> TLS certificates on several of the shop's sites expire, although an hourly job exists to prevent precisely that.</p>
+<ul>
+<li>An older <em>daily</em> job renewed certificates and tagged each one <code>auto-renewed</code>. It was switched off during a clean-up.</li>
+<li>A newer <em>hourly</em> job replaced it some weeks later. It used the <strong>same tag</strong>, and skipped anything that had it, meaning &quot;already handled&quot;.</li>
+<li>So any certificate the old job had ever renewed was skipped by the new one, <strong>for ever</strong>, even as that renewal ran out.</li>
+</ul>
+<p>The tag meant &quot;has ever been renewed&quot;. The job needed &quot;is valid now&quot;. It <em>already</em> looked up expiry dates, so the tag protected against nothing. The fix keeps it for audit only.</p>
+<p>Two more lessons. The weeks when <em>neither</em> job ran went unnoticed, because nothing alerts on a job that does not run. And an emergency bulk renewal gives every certificate the same expiry date, so they will all lapse together. <strong>When you repair in bulk, spread the dates.</strong></p>
+<h3 id="worked-example-c-two-machines-one-file">Worked example C: two machines, one file</h3>
+<p>An in-app scheduler runs every minute on <strong>every host</strong>: it selects uploaded price files with status <code>NEW</code> and imports them. There is no lock and no atomic claim. Two failures follow:</p>
+<ul>
+<li><strong>Both win.</strong> Two hosts import the same file at once, leaving duplicate rows.</li>
+<li><strong>The wrong one wins.</strong> A forgotten host with an outdated configuration sometimes gets there first. Its downstream calls fail. The healthy hosts have nothing in their logs, which is what makes it confusing: the same file passes or fails depending on who wins the race.</li>
+</ul>
+<p>A third is waiting. On start-up each process also <em>resumes</em> files marked <code>IN_PROGRESS</code>. The idea is crash recovery, but it cannot tell &quot;the owner died&quot; from &quot;the owner is working&quot;. Without an owner and a lease, every restart risks a duplicate.</p>
+<h3 id="worked-example-d-the-report-that-says-it-worked">Worked example D: the report that says it worked</h3>
+<p>A nightly job publishes a &quot;reorder&quot; message for each product running low, and emails a report headed &quot;Reorder completed&quot;. The real decision is made later, by a consumer, and may well be &quot;no&quot;. The report lists <em>attempts</em>, and people read it as <em>results</em>. If a job hands work on, its report should say &quot;queued&quot;, and something else should report the outcome.</p>
+<blockquote class="the">
+<p><strong>The pattern behind all four.</strong>
+None of these jobs crashed. Each did what it was told, under a condition its author had not pictured: a second copy of itself, an older copy of itself, a copy on another machine, or a later stage that could say no. <strong>Write the job as if a twin is running beside it, because some day one will be.</strong></p>
+</blockquote>
+<h2 id="9-practice">9. Practice</h2>
+<p><strong>Q1.</strong> The shop is in Tokyo (UTC+9). A CronJob has <code>schedule: &quot;30 19 1 * *&quot;</code>, no time zone, and emails &quot;this month's&quot; totals. The finance team says it always covers the wrong month. Why?</p>
+<details><summary>Answer</summary>
+<p>It runs at 19:30 UTC on the 1st, which is 04:30 in Tokyo on the <em>2nd</em>, so it is a day later than it looks. Moving it to &quot;the 31st in UTC&quot; does not work, because months differ in length. Set <code>timeZone: Asia/Tokyo</code> with <code>30 4 1 * *</code>. Then look closer: early on the 1st or 2nd, &quot;this month&quot; has only just begun. They want <em>last</em> month, computed from the scheduled date and not from <code>now()</code>.</p>
+</details>
+<p><strong>Q2.</strong> Someone adds <code>concurrencyPolicy: Forbid</code> to a payment job and says duplicates are now impossible. What do you reply?</p>
+<details><summary>Answer</summary>
+<p>It stops one Job overlapping another. It does not stop retries inside a Job (<code>backoffLimit</code> defaults to 6), the server still working after its caller died, a person running it by hand, a second cluster during a migration, or Kubernetes creating two Jobs. Use <code>Forbid</code>, <code>backoffLimit: 0</code> and a run lock as outer layers. The real protection is an idempotency key checked where the money is recorded.</p>
+</details>
+<p><strong>Q3.</strong> A job emails 10,000 customers and takes an hour. At email 6,000 the pod is killed. Design it so a restart is safe.</p>
+<details><summary>Answer</summary>
+<p>First build the list as rows in a table, with a unique key on (campaign, customer), so a restart cannot create duplicates. Workers claim a row atomically, send, then mark it <code>SENT</code>. A restart continues with what is still pending. Rows stuck in <code>IN_PROGRESS</code> past a lease are ambiguous: either accept a rare duplicate, or pass an idempotency key to the mail provider if it supports one. Add a cap and a kill switch.</p>
+</details>
+<p><strong>Q4.</strong> How would you find out that a nightly job did not run?</p>
+<details><summary>Answer</summary>
+<p>Not from error alerts, since there is no error. Use a <strong>dead man's switch</strong>: the job reports success when it finishes, and an alert fires if no report arrives in, say, 26 hours. In Kubernetes, alert on <code>time() - kube_cronjob_status_last_successful_time</code>. Better still, watch the <em>outcome</em>: &quot;certificates with less than 14 days left&quot; rising from zero would have exposed worked example B, whichever job was at fault.</p>
+</details>
+<h2 id="10-cheat-sheet-before-a-job-goes-live">10. Cheat sheet: before a job goes live</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>A good answer looks like</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Which time zone?</td>
+<td><code>timeZone</code> written down; not at :00 or :30</td>
+</tr>
+<tr>
+<td>Can two ticks overlap?</td>
+<td><code>concurrencyPolicy: Forbid</code></td>
+</tr>
+<tr>
+<td>Will it retry by itself?</td>
+<td><code>backoffLimit</code> chosen on purpose; 0 if it moves money</td>
+</tr>
+<tr>
+<td>Can it actually fail?</td>
+<td><code>set -e</code>, <code>curl --fail --max-time</code>, a real exit code</td>
+</tr>
+<tr>
+<td>Can two copies run?</td>
+<td><code>SET NX EX</code> with a unique token; fails closed</td>
+</tr>
+<tr>
+<td>What if one item runs twice?</td>
+<td>Idempotency key with a unique constraint at the receiver</td>
+</tr>
+<tr>
+<td>What if it dies half way?</td>
+<td>Progress stored per item; restart continues</td>
+</tr>
+<tr>
+<td>What if there are 100× more items?</td>
+<td>Chunks, a cap, a kill switch</td>
+</tr>
+<tr>
+<td>How will I know it did not run?</td>
+<td>Alert on time since last <em>success</em>, and on the outcome</td>
+</tr>
+<tr>
+<td>How do I stop it right now?</td>
+<td><code>suspend: true</code>, or a feature flag. Remember: killing the pod may not stop the server</td>
+</tr>
+<tr>
+<td>See what ran</td>
+<td><code>kubectl -n NS get cronjob,job --sort-by=.metadata.creationTimestamp</code></td>
+</tr>
+<tr>
+<td>Did one Job make two pods?</td>
+<td><code>kubectl -n NS get pods -l job-name=JOB</code></td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="11-kafka.html"><small>Previous</small>Kafka and event streaming</a><a class="nx" href="13-observability.html"><small>Next</small>Observability: logs, metrics and traces</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-every-job-runs-twice-eventually">1. The one idea: every job runs twice eventually</a></li><li><a href="#2-cron-syntax-and-time-zones">2. Cron syntax and time zones</a></li><li><a href="#3-three-places-to-schedule">3. Three places to schedule</a></li><li><a href="#4-the-kubernetes-cronjob-knob-by-knob">4. The Kubernetes CronJob, knob by knob</a></li><li><a href="#5-n-replicas-locks-and-leaders">5. N replicas: locks and leaders</a></li><li><a href="#6-idempotency-run-markers-and-time-windows">6. Idempotency, run markers and time windows</a></li><li><a href="#7-big-jobs-chunks-queues-and-caps">7. Big jobs: chunks, queues and caps</a></li><li><a href="#8-where-it-bites">8. Where it bites</a></li><li><a href="#9-practice">9. Practice</a></li><li><a href="#10-cheat-sheet-before-a-job-goes-live">10. Cheat sheet: before a job goes live</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

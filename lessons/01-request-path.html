@@ -1,0 +1,356 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>How a request reaches a service · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html" aria-current=page><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 01 of 16 · about 15 min</p><h1 id="how-a-request-reaches-a-service">How a request reaches a service</h1>
+<p>Opening one sign-in-protected web page goes through six separate systems: name resolution, a TCP connection, TLS, a reverse proxy, a sign-in gate and the application. Each one can fail by itself, and each produces a different symptom. This lesson takes that path apart, then looks at internal service calls, where the same chain applies with different parts. The habit to take away: <strong>find the last hop you can prove worked, then check the next one.</strong></p>
+<p>All names, addresses and measurements are invented for illustration. The examples follow an imaginary online shop at <code>example.com</code>.</p>
+<h2 id="1-the-one-idea-a-request-is-a-chain-of-handoffs">1. The one idea: a request is a chain of handoffs</h2>
+<p>You need to know what a URL is and be comfortable running commands in a terminal. Nothing else is assumed.</p>
+<p>It is easy to think of &quot;the server&quot; as one thing that is either up or down. In practice, every request is passed between several independent systems. Each has its own configuration, its own owner and its own way of failing.</p>
+<figure><img src="../images/lesson-01-1.svg" alt="Six hops: DNS, TCP, TLS, reverse proxy, auth gate, application" /><figcaption>Each box is a different system, often with a different owner. The symptom tells you which box to look at first.</figcaption></figure>
+<blockquote class="rule">
+<p><strong>Rule: the debugging habit</strong></p>
+<p>Do not start by guessing at the application. Find the <em>last hop you can prove worked</em> and check the next one. One command per hop is usually enough. The cheat sheet at the end lists them.</p>
+</blockquote>
+<h2 id="2-walking-a-request-hop-by-hop">2. Walking a request, hop by hop</h2>
+<p>Try these commands against a site you own. Your numbers will differ, but the shape will be the same.</p>
+<h3 id="hop-1--dns-from-a-name-to-an-ip-address">Hop 1 · DNS: from a name to an IP address</h3>
+<pre><code class="language-console"><span class="gp">$ </span>dig<span class="w"> </span>docs.example.com<span class="w"> </span>A<span class="w"> </span>+noall<span class="w"> </span>+answer
+<span class="go">docs.example.com.   60   IN   A   203.0.113.20</span>
+
+<span class="gp">$ </span>dig<span class="w"> </span>example.com<span class="w"> </span>NS<span class="w"> </span>+short
+<span class="go">ns1.dns-provider.example.</span>
+<span class="go">ns2.dns-provider.example.</span>
+
+<span class="gp">$ </span>whois<span class="w"> </span><span class="m">203</span>.0.113.20<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-i<span class="w"> </span>orgname
+<span class="go">OrgName:        Example Cloud Hosting</span>
+</code></pre>
+<p>Three facts, and what each one tells you:</p>
+<ul>
+<li><strong>The <code>60</code> is the TTL, in seconds.</strong> A resolver may cache this answer for up to a minute. If someone changes the record, clients can keep using the old IP for up to one TTL. Short TTLs make changes fast to roll out and fast to roll back. Long TTLs mean fewer lookups, but a change takes longer to reach everyone. (When you ask a caching resolver, the number shown is the time <em>remaining</em>.)</li>
+<li><strong>The nameservers belong to a DNS provider.</strong> They own the <em>answer</em>. They do not necessarily carry the <em>traffic</em>.</li>
+<li><strong>The IP belongs to a hosting provider, not to the DNS provider or a CDN.</strong> So the browser connects straight to the origin. If the site were proxied through a CDN, the IP would belong to the CDN, and the CDN would terminate TLS. A <code>whois</code> on the IP is the quickest way to tell the two apart.</li>
+</ul>
+<h3 id="hops-2-and-3--tcp-and-tls">Hops 2 and 3 · TCP and TLS</h3>
+<pre><code class="language-console"><span class="gp">$ </span>curl<span class="w"> </span>-sS<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>--max-time<span class="w"> </span><span class="m">10</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-w<span class="w"> </span><span class="s1">'dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} ttfb=%{time_starttransfer} http=%{http_version}\n'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>https://docs.example.com/
+<span class="go">dns=0.003 connect=0.033 tls=0.068 ttfb=0.103 http=2</span>
+</code></pre>
+<p>The values are <strong>cumulative</strong>, counted from the start. Subtract neighbours to get each step.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Interval</th>
+<th>How to compute it</th>
+<th>Example</th>
+<th>What it is</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DNS</td>
+<td><code>dns</code></td>
+<td>3 ms</td>
+<td>Answered from a nearby cache. A cold lookup takes tens of ms.</td>
+</tr>
+<tr>
+<td>TCP handshake</td>
+<td><code>connect − dns</code></td>
+<td>30 ms</td>
+<td>One network round trip (RTT). Your baseline for how far away the server is.</td>
+</tr>
+<tr>
+<td>TLS handshake</td>
+<td><code>tls − connect</code></td>
+<td>35 ms</td>
+<td>TLS 1.3 needs one round trip, so this should be close to one RTT. TLS 1.2 needs two.</td>
+</tr>
+<tr>
+<td>Server think-time</td>
+<td><code>ttfb − tls</code></td>
+<td>35 ms</td>
+<td>One RTT plus processing. Here, almost no processing. A slow application shows up in this row.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Take several samples. A single slow first connection is normal: route warm-up, Wi-Fi power saving and so on. <strong>Never conclude anything from one sample.</strong></p>
+<pre><code class="language-console"><span class="gp">$ </span><span class="nb">echo</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>openssl<span class="w"> </span>s_client<span class="w"> </span>-connect<span class="w"> </span>docs.example.com:443<span class="w"> </span>-servername<span class="w"> </span>docs.example.com<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span><span class="p">|</span><span class="w"> </span>openssl<span class="w"> </span>x509<span class="w"> </span>-noout<span class="w"> </span>-subject<span class="w"> </span>-issuer<span class="w"> </span>-dates
+<span class="go">subject=CN=*.example.com</span>
+<span class="go">issuer=C=XX, O=Example Trust, CN=Example Trust TLS CA</span>
+<span class="go">notBefore=...</span>
+<span class="go">notAfter=...</span>
+</code></pre>
+<p>The <code>notAfter</code> date belongs in an automated alert, not only in a calendar.</p>
+<p><code>-servername</code> sets <strong>SNI</strong>, which tells the server which hostname you want before encryption starts, so one IP can serve certificates for many sites. If you leave it out with an older client, many servers return a default certificate, and you end up investigating a &quot;wrong certificate&quot; that only exists because of how you ran the test.</p>
+<blockquote class="trap">
+<p><strong>Trap: wildcard certificates widen the blast radius</strong></p>
+<p>A <code>*.example.com</code> certificate is convenient: every subdomain is covered by a single renewal. The cost is that when it expires or is revoked, every subdomain that uses it fails on the same day. It also matches only one label, so <code>a.b.example.com</code> is not covered, and neither is bare <code>example.com</code> unless it is listed separately.</p>
+</blockquote>
+<h3 id="hops-4-and-5--the-reverse-proxy-and-the-sign-in-gate">Hops 4 and 5 · the reverse proxy and the sign-in gate</h3>
+<pre><code class="language-console"><span class="gp">$ </span>curl<span class="w"> </span>-sS<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>-D<span class="w"> </span>-<span class="w"> </span>https://docs.example.com/<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-iv<span class="w"> </span>cookie
+<span class="go">HTTP/2 302</span>
+<span class="go">server: nginx</span>
+<span class="go">location: /oauth2/start?...</span>
+
+<span class="gp">$ </span>curl<span class="w"> </span>-sSL<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>-w<span class="w"> </span><span class="s1">'%{url_effective}\n'</span><span class="w"> </span>https://docs.example.com/<span class="w"> </span><span class="p">|</span><span class="w"> </span>sed<span class="w"> </span><span class="s1">'s/?.*//'</span>
+<span class="go">https://login.example.net/signin</span>
+</code></pre>
+<p>The first response did not come from the application. It came from a <strong>reverse proxy</strong> running an <strong>auth-proxy pattern</strong>: with no session cookie, it sends you to an identity provider's sign-in page (OAuth 2.0 / OpenID Connect). After you sign in, the proxy sets a cookie. Later requests carry that cookie, and the proxy forwards them to the application, usually with headers that say who you are.</p>
+<p>This pattern is common because it moves authentication <em>out of</em> every application and into one place in front of them. The catch is that the application trusts the proxy completely. Anything that reaches the application <em>without</em> going through the proxy is unauthenticated, unless the application checks credentials itself.</p>
+<blockquote class="rule">
+<p><strong>Rule: never expose a backend that trusts its proxy</strong></p>
+<p>If the application's port is reachable directly, or a routing rule sends a whole path prefix around the gate, anyone can read it, or forge the &quot;who you are&quot; header. When some routes must bypass sign-in (webhooks, signed share links), carve out those <em>individual</em> routes and make each authenticate with its own token or HMAC signature. Let everything else fall through to the gate. The proxy should also strip any identity headers the client sent.</p>
+</blockquote>
+<h2 id="3-documents-say-one-thing-the-wire-says-another">3. Documents say one thing, the wire says another</h2>
+<p><strong>Worked example: the CDN that was not there.</strong> An invented shop's runbook says &quot;all traffic passes through the CDN, which caches images&quot;. Pages are slow, so an engineer spends a morning tuning cache rules, with no effect. Then they check:</p>
+<pre><code class="language-console"><span class="gp">$ </span>dig<span class="w"> </span>+short<span class="w"> </span>www.example.com
+<span class="go">203.0.113.44</span>
+<span class="gp">$ </span>whois<span class="w"> </span><span class="m">203</span>.0.113.44<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-i<span class="w"> </span>orgname
+<span class="go">OrgName:        Example Cloud Hosting</span>
+<span class="gp">$ </span>curl<span class="w"> </span>-sS<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>-D<span class="w"> </span>-<span class="w"> </span>https://www.example.com/logo.png<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-iE<span class="w"> </span><span class="s1">'^(server|via|age|x-cache)'</span>
+<span class="go">server: nginx</span>
+</code></pre>
+<p>The IP belongs to the hosting company. There is no <code>via</code>, <code>age</code> or cache header. The CDN was bypassed during some earlier test, and the runbook was never updated. Every cache rule was correct and irrelevant.</p>
+<blockquote class="trap">
+<p><strong>Trap: documentation is a claim, a measurement is a fact</strong></p>
+<p>Before you reason from an architecture document, spend 30 seconds checking it against reality with <code>dig</code>, <code>whois</code> and <code>curl -D -</code>. After any large infrastructure change, assume every diagram is out of date until you have checked it.</p>
+</blockquote>
+<p>One related point: <strong>port 80 and port 443 are separate listeners</strong> and can be configured separately, even on different machines. A test of <code>http://</code> says nothing reliable about <code>https://</code>.</p>
+<h2 id="4-inside-the-network-service-names-and-internal-load-balancers">4. Inside the network: service names and internal load balancers</h2>
+<p>Service-to-service calls follow the same chain, with internal pieces in place of the public ones.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Hop</th>
+<th>Public request</th>
+<th>Internal service call</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Name</td>
+<td>Public DNS (<code>www.example.com</code>)</td>
+<td>Private or cluster DNS (<code>orders.shop.svc.cluster.local</code>), <em>or</em> a line in <code>/etc/hosts</code>, <em>or</em> a raw IP in config</td>
+</tr>
+<tr>
+<td>Address</td>
+<td>Public IP</td>
+<td>Private IP (such as 10.x), often an <strong>internal load balancer</strong> (ILB)</td>
+</tr>
+<tr>
+<td>TLS</td>
+<td>Always</td>
+<td>Often plain HTTP inside a trusted network, or mutual TLS in a service mesh</td>
+</tr>
+<tr>
+<td>Routing</td>
+<td>Edge proxy or load balancer</td>
+<td>ILB, an API gateway such as Envoy, or Kubernetes Service routing</td>
+</tr>
+<tr>
+<td>Auth</td>
+<td>User sign-in</td>
+<td>Service tokens, mTLS identity, or (weakest) network position</td>
+</tr>
+<tr>
+<td>Backends</td>
+<td>App servers</td>
+<td>Pods or VMs, chosen by a health check</td>
+</tr>
+</tbody>
+</table></div>
+<p>A load balancer keeps a list of <strong>backends</strong> and sends each request to a healthy one. What happens when that list is <strong>empty</strong>, because every backend failed its health check or was scaled to zero, depends on the kind:</p>
+<ul>
+<li>A <strong>layer 7 (HTTP)</strong> balancer still accepts the TCP connection and returns an error itself, usually <code>503</code>. So <strong>TCP connected and HTTP answered, but nothing behind the balancer ever saw the request.</strong></li>
+<li>A <strong>layer 4 (TCP)</strong> balancer does not speak HTTP, so you usually see a reset or a timeout.</li>
+</ul>
+<h3 id="two-ways-to-ask-what-is-the-address">Two ways to ask &quot;what is the address?&quot;</h3>
+<p><code>dig</code> talks directly to a DNS server. Programs usually do not work that way. They call a library function, <strong><code>getaddrinfo</code></strong>, which follows the operating system's rules. On Linux those rules are in <code>/etc/nsswitch.conf</code>, and they normally say <code>files dns</code>: look in <code>/etc/hosts</code> first, then ask DNS. The function may also use a local cache, a search suffix from <code>/etc/resolv.conf</code>, or both. Some runtimes then add their own cache on top.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Tool</th>
+<th>What it uses</th>
+<th>Sees <code>/etc/hosts</code>?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>dig</code>, <code>nslookup</code></td>
+<td>A DNS server, directly</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>getent ahosts NAME</code> (Linux)</td>
+<td><code>getaddrinfo</code>, like most programs</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>dscacheutil -q host -a name NAME</code> (macOS)</td>
+<td>The system resolver</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>curl</code>, most applications</td>
+<td><code>getaddrinfo</code> or equivalent</td>
+<td>Yes</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote class="rule">
+<p><strong>Rule: the name lookup path is not just DNS</strong></p>
+<p>Two tools on the same machine can give two different IPs, and both can be &quot;right&quot;. To learn what the application gets, use a tool that takes the application's path. Run it on the same machine, and inside the same container.</p>
+</blockquote>
+<h3 id="what-nc-proves-and-what-it-does-not">What <code>nc</code> proves, and what it does not</h3>
+<p><code>nc -vz HOST PORT</code> opens a TCP connection and reports success. Normally that proves something is listening and the path is open. But many laptops run a VPN client, a transparent proxy or a security agent that <strong>intercepts connections</strong>. It accepts your connection <em>locally</em>, reports success at once, and only afterwards tries to reach the far end. Then <code>nc</code> succeeds for any address, including one that does not exist.</p>
+<p>Two quick defences:</p>
+<pre><code class="language-console"><span class="gp">$ </span>nc<span class="w"> </span>-vz<span class="w"> </span>-w<span class="w"> </span><span class="m">3</span><span class="w"> </span><span class="m">192</span>.0.2.99<span class="w"> </span><span class="m">9999</span>
+<span class="go">Connection to 192.0.2.99 port 9999 succeeded!    # nobody lives there: the test itself is lying</span>
+
+<span class="gp">$ </span>curl<span class="w"> </span>-sS<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>-w<span class="w"> </span><span class="s1">'connect=%{time_connect} code=%{http_code}\n'</span><span class="w"> </span>--max-time<span class="w"> </span><span class="m">5</span><span class="w"> </span>http://192.0.2.99:9999/
+<span class="go">curl: (52) Empty reply from server               # the application-level request tells the truth</span>
+</code></pre>
+<p>First, test an address that <em>should</em> fail. If it &quot;succeeds&quot;, discard all your <code>nc</code> results from that machine. Second, confirm with an <strong>application-level request</strong>: an HTTP status, a TLS certificate or a database greeting that only the real server could produce.</p>
+<h2 id="5-where-it-bites">5. Where it bites</h2>
+<h3 id="worked-example-a-a-hardcoded-ip-that-outlived-its-backend">Worked example A: a hardcoded IP that outlived its backend</h3>
+<p><strong>Symptom:</strong> in an imaginary shop, product photos upload correctly but their thumbnails never appear. The log says only &quot;thumbnail error&quot;.</p>
+<p><strong>Walking the chain:</strong> the upload handler calls an internal thumbnail service. The URL comes from a setting whose <em>default in code</em> is a raw IP, <code>http://192.0.2.10</code>. That was the load balancer in the shop's previous data centre. Nobody set the property in the new one, so the default was used. The old balancer is still powered on, but the servers behind it are off.</p>
+<ul>
+<li>Hop 1 (name): skipped, because it is a raw IP. A DNS change can never fix a raw IP.</li>
+<li>Hop 2 (TCP): worked. The old balancer is still listening.</li>
+<li>Hop 3 (TLS): not used; it is plain HTTP.</li>
+<li>Hop 4 (load balancer): <strong>failed here</strong>, with <code>503 no healthy upstream</code>.</li>
+</ul>
+<p><strong>Fix:</strong> set the property to the new service <em>name</em>, remove the default, and search the code for other raw addresses.</p>
+<h3 id="worked-example-b-one-machine-with-a-private-opinion">Worked example B: one machine with a private opinion</h3>
+<p><strong>Symptom:</strong> some parcel labels fail to print with <code>503</code> from the courier gateway. The same call, tested by hand from a container, always returns <code>200</code>.</p>
+<p><strong>Walking the chain:</strong> print jobs sit in a shared table, and any worker may pick one up. Most workers are containers. One is a forgotten VM. Its <code>/etc/hosts</code> has a line, added years ago as a temporary fix, that maps <code>courier-gateway</code> to the retired balancer. Containers resolve the same name through cluster DNS to the new one. Same name, two answers, decided by which machine won the job.</p>
+<p>The confirming step is one command on each kind of machine: <code>getent hosts courier-gateway</code>.</p>
+<blockquote class="trap">
+<p><strong>Trap: the red herring</strong></p>
+<p>Suppose the failing requests also carry an odd-looking header, and the team spends a day removing it. It was harmless: successful requests carried it too. Before you fix something that looks strange, prove that it is <em>absent</em> when things work.</p>
+</blockquote>
+<h3 id="the-pattern-behind-both">The pattern behind both</h3>
+<blockquote class="outage">
+<p><strong>Outage pattern: the zombie front door</strong></p>
+<p>Turning off the <em>backends</em> while leaving the old <em>front door</em> up turns &quot;connection refused&quot; (fast, obvious) into a <code>503</code> that looks like an application error. Anything that still points at the old address (raw IPs in config, hosts files, client caches, long TTLs) fails confusingly instead of loudly. When you move a service, list every way a client can learn its address, not just DNS records.</p>
+</blockquote>
+<h2 id="6-who-sent-that-5xx">6. Who sent that 5xx?</h2>
+<p>The status code alone is not enough. You also need to know which layer generated it. Check the body and headers: proxies have recognisable error pages (nginx's small HTML page, Envoy's <code>upstream connect error</code> or <code>no healthy upstream</code>) and often their own <code>server:</code> header.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Usually means</th>
+<th>Usually generated by</th>
+<th>Check next</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>502 Bad Gateway</td>
+<td>The proxy got a refusal, an early close or an invalid reply from the backend</td>
+<td>Proxy</td>
+<td>Backend crashed mid-request, wrong port, HTTP vs HTTPS mismatch</td>
+</tr>
+<tr>
+<td>503 Service Unavailable</td>
+<td>No healthy backend, or load shedding</td>
+<td>Proxy, sometimes the app</td>
+<td>Backend health and replica count: is anything there at all?</td>
+</tr>
+<tr>
+<td>504 Gateway Timeout</td>
+<td>The backend took longer than the proxy's timeout</td>
+<td>Proxy</td>
+<td>Slow queries, downstream calls, thread-pool exhaustion</td>
+</tr>
+<tr>
+<td>500 Internal Server Error</td>
+<td>The application threw an error</td>
+<td>Application</td>
+<td>Application logs for that request</td>
+</tr>
+<tr>
+<td>401 / 403</td>
+<td>Not authenticated / not allowed</td>
+<td>Auth gate or app</td>
+<td>Cookie present? Token expired? Right group?</td>
+</tr>
+<tr>
+<td>302 loop</td>
+<td>The cookie never sticks</td>
+<td>Auth gate</td>
+<td>Cookie domain and path, <code>Secure</code> flag on plain HTTP, clock skew</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="7-practice">7. Practice</h2>
+<p><strong>Q1.</strong> You open an internal site in a private window and get the sign-in redirect. After signing in, the page returns <code>503</code>. Which hops are proven, and what do you check first?</p>
+<details><summary>Reasoning</summary>
+<p>DNS, TCP, TLS and the proxy are proven, because the proxy answered with a redirect. Sign-in worked too. The 503 comes from hop 4 or 6. Look at the response's <code>server:</code> header and body. The proxy's own error page means it has no healthy application to send to (application down, wrong upstream port). A page in the application's style means the application is up and returning 503 itself, for example because its database is down.</p>
+</details>
+<p><strong>Q2.</strong> On a Linux VM, <code>dig payments.internal.example.com</code> returns the new IP, but the application's logs show it connecting to the old one. Why, and which command shows the application's view?</p>
+<details><summary>Reasoning</summary>
+<p><code>dig</code> bypasses <code>/etc/hosts</code>, and the application does not. Run <code>getent ahosts payments.internal.example.com</code>, then <code>grep payments /etc/hosts</code>. If both agree with <code>dig</code>, suspect the application itself: a DNS cache in the runtime, a connection pool that never closed its old sockets, or a raw IP in its configuration.</p>
+</details>
+<p><strong>Q3.</strong> You switch a DNS record to a new IP at 10:00. The TTL was 3600. At 10:20 some users still hit the old server. Is something broken?</p>
+<details><summary>Reasoning</summary>
+<p>No. Resolvers that cached the record just before 10:00 can keep it until about 11:00. That is why you lower the TTL <em>before</em> a planned change, by at least one old TTL, and keep the old target working until a full old TTL has passed.</p>
+</details>
+<p><strong>Q4.</strong> From your laptop on a VPN, <code>nc -vz 10.0.40.10 5432</code> succeeds, but the database client hangs. Is the firewall open?</p>
+<details><summary>Reasoning</summary>
+<p>You do not know yet. The VPN client may have accepted the connection locally. Try <code>nc</code> against an unused address. If that succeeds too, the test proves nothing. Make an application-level request, such as <code>pg_isready -h 10.0.40.10</code>, ideally from the machine that actually needs access.</p>
+</details>
+<h2 id="8-cheat-sheet-one-command-per-hop">8. Cheat sheet: one command per hop</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Hop</th>
+<th>Command</th>
+<th>Proves</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DNS (server's view)</td>
+<td><code>dig +noall +answer HOST A</code> · <code>dig +trace HOST</code></td>
+<td>The record and its TTL; the delegation chain</td>
+</tr>
+<tr>
+<td>DNS (app's view)</td>
+<td><code>getent ahosts HOST</code></td>
+<td>What <code>/etc/hosts</code> plus DNS give the process</td>
+</tr>
+<tr>
+<td>Who owns the IP</td>
+<td><code>whois IP | grep -i org</code></td>
+<td>Cloud, CDN or your own network</td>
+</tr>
+<tr>
+<td>TCP</td>
+<td><code>nc -vz -w 3 HOST 443</code></td>
+<td>Something accepted the connection; confirm it was the real server</td>
+</tr>
+<tr>
+<td>TLS</td>
+<td><code>openssl s_client -connect HOST:443 -servername HOST</code></td>
+<td>Certificate name, chain, expiry, protocol</td>
+</tr>
+<tr>
+<td>HTTP and timings</td>
+<td><code>curl -sS -o /dev/null -D - -w '…%{time_total}…' URL</code></td>
+<td>Status, which proxy answered, where the time went</td>
+</tr>
+<tr>
+<td>Bypass DNS</td>
+<td><code>curl --resolve HOST:443:IP https://HOST/</code></td>
+<td>Tests one specific address with the correct SNI and Host header</td>
+</tr>
+<tr>
+<td>Redirect chain</td>
+<td><code>curl -sSL -o /dev/null -w '%{url_effective}' URL</code></td>
+<td>Where auth redirects end up</td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><span></span><a class="nx" href="02-processes-vms-containers.html"><small>Next</small>Processes, VMs and containers</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-a-request-is-a-chain-of-handoffs">1. The one idea: a request is a chain of handoffs</a></li><li><a href="#2-walking-a-request-hop-by-hop">2. Walking a request, hop by hop</a></li><li><a href="#3-documents-say-one-thing-the-wire-says-another">3. Documents say one thing, the wire says another</a></li><li><a href="#4-inside-the-network-service-names-and-internal-load-balancers">4. Inside the network: service names and internal load balancers</a></li><li><a href="#5-where-it-bites">5. Where it bites</a></li><li><a href="#6-who-sent-that-5xx">6. Who sent that 5xx?</a></li><li><a href="#7-practice">7. Practice</a></li><li><a href="#8-cheat-sheet-one-command-per-hop">8. Cheat sheet: one command per hop</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

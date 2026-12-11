@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 244.0" role="img" aria-label="Log pipeline: app writes to stdout, node file, Fluent Bit, Elasticsearch, Kibana"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="244.0" fill="#F2F4F6"/>
+        <defs><marker id="mk132" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="16" class="svg-title svg-accent">HOW A LINE REACHES YOUR SCREEN</text>
+        <rect x="0" y="34" width="150" height="78" rx="9" class="fill-surface"/><rect x="0" y="34" width="150" height="78" rx="9" class="stroke-line"/>
+        <text x="10" y="56" class="svg-label svg-ink">app</text>
+        <text x="10" y="73" class="svg-label svg-muted">writes to stdout</text>
+        <text x="10" y="90" class="svg-label svg-warn">level too low</text>
+        <text x="10" y="107" class="svg-label svg-warn">lost here</text>
+        <path d="M150 73 L182 73" class="stroke-muted" marker-end="url(#mk132)"/>
+        <rect x="186" y="34" width="160" height="78" rx="9" class="fill-surface"/><rect x="186" y="34" width="160" height="78" rx="9" class="stroke-line"/>
+        <text x="196" y="56" class="svg-label svg-ink">node log file</text>
+        <text x="196" y="73" class="svg-label svg-muted">/var/log/containers</text>
+        <text x="196" y="90" class="svg-label svg-warn">rotated away</text>
+        <text x="196" y="107" class="svg-label svg-warn">with the pod</text>
+        <path d="M346 73 L378 73" class="stroke-muted" marker-end="url(#mk132)"/>
+        <rect x="382" y="34" width="180" height="78" rx="9" class="fill-sunken"/><rect x="382" y="34" width="180" height="78" rx="9" class="stroke-accent"/>
+        <text x="392" y="56" class="svg-label svg-ink">Fluent Bit</text>
+        <text x="392" y="73" class="svg-label svg-muted">one per node, tails</text>
+        <text x="392" y="90" class="svg-label svg-warn">drops by rule</text>
+        <text x="392" y="107" class="svg-label svg-warn">and filters</text>
+        <path d="M562 73 L594 73" class="stroke-muted" marker-end="url(#mk132)"/>
+        <rect x="598" y="34" width="160" height="78" rx="9" class="fill-surface"/><rect x="598" y="34" width="160" height="78" rx="9" class="stroke-line"/>
+        <text x="608" y="56" class="svg-label svg-ink">Elasticsearch</text>
+        <text x="608" y="73" class="svg-label svg-muted">hot, warm, cold</text>
+        <text x="608" y="90" class="svg-label svg-warn">deleted by age</text>
+        <path d="M758 73 L790 73" class="stroke-muted" marker-end="url(#mk132)"/>
+        <rect x="794" y="34" width="106" height="78" rx="9" class="fill-surface"/><rect x="794" y="34" width="106" height="78" rx="9" class="stroke-line"/>
+        <text x="804" y="56" class="svg-label svg-ink">Kibana</text>
+        <text x="804" y="73" class="svg-label svg-muted">you search</text>
+        <text x="804" y="90" class="svg-label svg-warn">time range</text>
+        <text x="0" y="150" class="svg-label svg-warn">Amber = where a line can disappear. Walk this left to right before you conclude &quot;it never happened&quot;.</text>
+        <text x="0" y="178" class="svg-label svg-muted">kubectl logs reads stage 2, so it can show lines that stage 3 filtered out, for a short time.</text>
+      </svg>

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 214.0" role="img" aria-label="Write path from MySQL through Kafka and the search consumer to the Solr leader, then to PULL replicas and the search API"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="214.0" fill="#F2F4F6"/>
+        <defs><marker id="s10b" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="14" class="svg-title svg-accent">FROM A DATABASE ROW TO A SEARCH RESULT</text>
+        <rect x="0" y="30" width="140" height="60" rx="9" class="fill-surface stroke-line"/><text x="10" y="54" class="svg-label svg-ink">MySQL products</text><text x="10" y="74" class="svg-label svg-muted">source of truth</text>
+        <path d="M140 60 L166 60" class="stroke-muted" marker-end="url(#s10b)"/>
+        <rect x="168" y="30" width="160" height="60" rx="9" class="fill-surface stroke-line"/><text x="178" y="54" class="svg-label svg-ink">Kafka topic</text><text x="178" y="74" class="svg-label svg-muted">product-updates</text>
+        <path d="M328 60 L354 60" class="stroke-muted" marker-end="url(#s10b)"/>
+        <rect x="356" y="30" width="160" height="60" rx="9" class="fill-surface stroke-line"/><text x="366" y="54" class="svg-label svg-ink">search indexer</text><text x="366" y="74" class="svg-label svg-muted">enrich + write</text>
+        <path d="M516 60 L542 60" class="stroke-muted" marker-end="url(#s10b)"/>
+        <rect x="544" y="30" width="150" height="60" rx="9" class="fill-sunken stroke-accent"/><text x="554" y="54" class="svg-label svg-ink">TLOG leader</text><text x="554" y="74" class="svg-label svg-muted">hard commit</text>
+        <path d="M694 60 L720 60" class="stroke-muted" marker-end="url(#s10b)"/>
+        <rect x="722" y="30" width="165" height="60" rx="9" class="fill-sunken stroke-accent"/><text x="732" y="54" class="svg-label svg-ink">PULL replicas</text><text x="732" y="74" class="svg-label svg-muted">copy + new searcher</text>
+        <text x="0" y="120" class="svg-label svg-warn">saved, but no event</text>
+        <text x="168" y="120" class="svg-label svg-warn">wrong topic?</text><text x="168" y="137" class="svg-label svg-warn">consumer lag?</text>
+        <text x="356" y="120" class="svg-label svg-warn">exception caught,</text><text x="356" y="137" class="svg-label svg-warn">message acked anyway</text>
+        <text x="544" y="120" class="svg-label svg-warn">version conflict?</text><text x="544" y="137" class="svg-label svg-warn">not yet committed</text>
+        <text x="722" y="120" class="svg-label svg-warn">not yet copied;</text><text x="722" y="137" class="svg-label svg-warn">pods disagree briefly</text>
+        <text x="0" y="172" class="svg-label svg-muted">Debug left to right: find the last box that already has the right value.</text>
+      </svg>

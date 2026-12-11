@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 214.0" role="img" aria-label="Six partitions of the orders topic assigned to seven members of group billing, leaving one idle, while another group receives all partitions independently"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="214.0" fill="#F2F4F6"/>
+        <defs><marker id="k11b" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="14" class="svg-title svg-accent">TOPIC orders · 6 PARTITIONS</text>
+        <rect x="0" y="26" width="70" height="36" rx="6" class="fill-surface stroke-line"/><text x="24" y="49" class="svg-label svg-ink">P0</text>
+        <rect x="80" y="26" width="70" height="36" rx="6" class="fill-surface stroke-line"/><text x="104" y="49" class="svg-label svg-ink">P1</text>
+        <rect x="160" y="26" width="70" height="36" rx="6" class="fill-surface stroke-line"/><text x="184" y="49" class="svg-label svg-ink">P2</text>
+        <rect x="240" y="26" width="70" height="36" rx="6" class="fill-surface stroke-line"/><text x="264" y="49" class="svg-label svg-ink">P3</text>
+        <rect x="320" y="26" width="70" height="36" rx="6" class="fill-surface stroke-line"/><text x="344" y="49" class="svg-label svg-ink">P4</text>
+        <rect x="400" y="26" width="70" height="36" rx="6" class="fill-surface stroke-line"/><text x="424" y="49" class="svg-label svg-ink">P5</text>
+        <path d="M35 64 L35 104" class="stroke-muted" marker-end="url(#k11b)"/><path d="M115 64 L115 104" class="stroke-muted" marker-end="url(#k11b)"/><path d="M195 64 L195 104" class="stroke-muted" marker-end="url(#k11b)"/><path d="M275 64 L275 104" class="stroke-muted" marker-end="url(#k11b)"/><path d="M355 64 L355 104" class="stroke-muted" marker-end="url(#k11b)"/><path d="M435 64 L435 104" class="stroke-muted" marker-end="url(#k11b)"/>
+        <rect x="0" y="108" width="70" height="36" rx="6" class="fill-sunken stroke-accent"/><text x="20" y="131" class="svg-label svg-ink">c1</text>
+        <rect x="80" y="108" width="70" height="36" rx="6" class="fill-sunken stroke-accent"/><text x="100" y="131" class="svg-label svg-ink">c2</text>
+        <rect x="160" y="108" width="70" height="36" rx="6" class="fill-sunken stroke-accent"/><text x="180" y="131" class="svg-label svg-ink">c3</text>
+        <rect x="240" y="108" width="70" height="36" rx="6" class="fill-sunken stroke-accent"/><text x="260" y="131" class="svg-label svg-ink">c4</text>
+        <rect x="320" y="108" width="70" height="36" rx="6" class="fill-sunken stroke-accent"/><text x="340" y="131" class="svg-label svg-ink">c5</text>
+        <rect x="400" y="108" width="70" height="36" rx="6" class="fill-sunken stroke-accent"/><text x="420" y="131" class="svg-label svg-ink">c6</text>
+        <rect x="490" y="108" width="90" height="36" rx="6" class="fill-surface stroke-line"/><text x="502" y="131" class="svg-label svg-warn">c7 idle</text>
+        <text x="0" y="170" class="svg-label svg-muted">group billing · 7 members: more members than partitions, so one waits</text>
+        <rect x="640" y="26" width="250" height="118" rx="9" class="fill-surface stroke-line"/>
+        <text x="654" y="52" class="svg-label svg-ink">group analytics</text><text x="654" y="72" class="svg-label svg-muted">gets all 6 partitions too,</text><text x="654" y="90" class="svg-label svg-muted">with its own offsets.</text><text x="654" y="116" class="svg-label svg-muted">+ any other groups</text>
+      </svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 224.0" role="img" aria-label="Documents are split into terms; the inverted index maps each term to the documents that contain it"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="224.0" fill="#F2F4F6"/>
+        <defs><marker id="s10a" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="14" class="svg-title svg-accent">DOCUMENTS</text>
+        <rect x="0" y="28" width="230" height="40" rx="8" class="fill-surface stroke-line"/><text x="12" y="53" class="svg-label svg-ink">doc 1 · Coffee House</text>
+        <rect x="0" y="78" width="230" height="40" rx="8" class="fill-surface stroke-line"/><text x="12" y="103" class="svg-label svg-ink">doc 2 · Pizza House</text>
+        <rect x="0" y="128" width="230" height="40" rx="8" class="fill-surface stroke-line"/><text x="12" y="153" class="svg-label svg-ink">doc 3 · The Coffee Bar</text>
+        <path d="M236 98 L300 98" class="stroke-muted" marker-end="url(#s10a)"/><text x="240" y="90" class="svg-label svg-muted">analyse</text>
+        <text x="310" y="14" class="svg-title svg-accent">INVERTED INDEX</text>
+        <rect x="310" y="28" width="250" height="148" rx="8" class="fill-sunken stroke-accent"/>
+        <text x="325" y="54" class="svg-label svg-ink">bar</text><text x="430" y="54" class="svg-label svg-muted">→ 3</text>
+        <text x="325" y="84" class="svg-label svg-accent">coffee</text><text x="430" y="84" class="svg-label svg-accent">→ 1, 3</text>
+        <text x="325" y="114" class="svg-label svg-accent">house</text><text x="430" y="114" class="svg-label svg-accent">→ 1, 2</text>
+        <text x="325" y="144" class="svg-label svg-ink">pizza</text><text x="430" y="144" class="svg-label svg-muted">→ 2</text>
+        <path d="M566 98 L630 98" class="stroke-muted" marker-end="url(#s10a)"/>
+        <text x="640" y="14" class="svg-title svg-accent">QUERY: coffee AND house</text>
+        <text x="640" y="60" class="svg-label svg-ink">{1, 3} ∩ {1, 2} = {1}</text>
+        <text x="640" y="90" class="svg-label svg-muted">two lookups and a merge;</text><text x="640" y="108" class="svg-label svg-muted">no document is read until</text><text x="640" y="126" class="svg-label svg-muted">the match is known</text>
+      </svg>

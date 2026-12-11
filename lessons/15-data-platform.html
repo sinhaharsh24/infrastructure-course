@@ -1,0 +1,483 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Data platform basics · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html" aria-current=page><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 15 of 16 · about 20 min</p><h1 id="data-platform-basics">Data platform basics</h1>
+<p>Your production database is built to find one row quickly. Analytics needs to read <strong>one column of every row</strong>. Those two jobs want opposite layouts on disk, so businesses keep a second copy of their data, and almost every data-platform problem is a problem with that copy: it is late, it is duplicated, it is shifted by a time zone, or it quietly stopped. This lesson teaches the layouts, the copying, and how to distrust the copy correctly.</p>
+<h2 id="1-the-one-idea-the-layout-decides-which-questions-are-cheap">1. The one idea: the layout decides which questions are cheap</h2>
+<p>You should be comfortable with SQL and with the idea of an index. <a href="07-relational-databases.html">Lesson 07</a> (relational databases) and <a href="11-kafka.html">Lesson 11</a> (Kafka) help.</p>
+<p>Compare two questions about the same table:</p>
+<pre><code class="language-sql"><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">payments</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">4711</span><span class="p">;</span><span class="w">                    </span><span class="c1">-- show me one thing</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">reason</span><span class="p">,</span><span class="w"> </span><span class="k">sum</span><span class="p">(</span><span class="n">amount</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">payments</span><span class="w"> </span><span class="k">GROUP</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">reason</span><span class="p">;</span><span class="w">  </span><span class="c1">-- add up everything</span>
+</code></pre>
+<p>The first wants every column of one row. The second wants two columns of every row. A disk reads <em>neighbouring</em> bytes quickly and scattered bytes slowly. So the question is: <strong>what did you put next to what?</strong></p>
+<figure><img src="../images/lesson-15-1.svg" alt="Row layout keeps each record together; columnar layout keeps each column together" /><figcaption>Same data, opposite neighbours. Neither is better; each makes the other's question expensive.</figcaption></figure>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>OLTP (transactions)</th>
+<th>OLAP (analytics)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Typical question</td>
+<td>Fetch or change one order</td>
+<td>Sum a year of orders by city</td>
+</tr>
+<tr>
+<td>Rows touched</td>
+<td>1 to 100</td>
+<td>Millions to billions</td>
+</tr>
+<tr>
+<td>Columns touched</td>
+<td>Nearly all</td>
+<td>A few</td>
+</tr>
+<tr>
+<td>Writes</td>
+<td>Constant, small, one row at a time</td>
+<td>Large batches</td>
+</tr>
+<tr>
+<td>Must be</td>
+<td>Correct this millisecond, many users at once</td>
+<td>Fast over huge scans, few users</td>
+</tr>
+<tr>
+<td>Layout</td>
+<td>Row</td>
+<td>Column</td>
+</tr>
+<tr>
+<td>Examples</td>
+<td>MySQL, PostgreSQL</td>
+<td>ClickHouse, BigQuery, Snowflake, Databricks</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>OLTP</strong> is online <em>transaction</em> processing; <strong>OLAP</strong> is online <em>analytical</em> processing. Running the second question on the first system is a classic outage: one report fills the cache with rows nobody needs and every customer request slows down. That is why the copy exists.</p>
+<blockquote class="rule">
+<p><strong>Rule: the copy is not the truth.</strong> The transactional database is the source of truth. Everything downstream is a copy with a delay, a history and some bugs. Before trusting a number, ask: copied <strong>from where</strong>, <strong>how long ago</strong>, and <strong>how would I know if it stopped?</strong></p>
+</blockquote>
+<h2 id="2-why-columnar-storage-compresses-so-well">2. Why columnar storage compresses so well</h2>
+<p>An illustrative table of 100 million payments. The numbers are invented, but the pattern is what you will find in any real one:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Column</th>
+<th>Uncompressed</th>
+<th>On disk</th>
+<th>Ratio</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>status</code></td>
+<td>800 MiB</td>
+<td>8 MiB</td>
+<td>100×</td>
+<td>Very few distinct values</td>
+</tr>
+<tr>
+<td><code>reason</code></td>
+<td>2,000 MiB</td>
+<td>200 MiB</td>
+<td>10×</td>
+<td>A modest list of repeated strings</td>
+</tr>
+<tr>
+<td><code>created_at</code></td>
+<td>800 MiB</td>
+<td>115 MiB</td>
+<td>7×</td>
+<td>Neighbouring rows have similar times</td>
+</tr>
+<tr>
+<td><code>amount</code></td>
+<td>1,500 MiB</td>
+<td>250 MiB</td>
+<td>6×</td>
+<td>Varied, but often round</td>
+</tr>
+<tr>
+<td><code>sync_uuid</code></td>
+<td>3,600 MiB</td>
+<td>2,800 MiB</td>
+<td>1.3×</td>
+<td>A random ID per row: nothing repeats</td>
+</tr>
+</tbody>
+</table></div>
+<p>You can measure your own in ClickHouse:</p>
+<pre><code class="language-sql"><span class="k">SELECT</span><span class="w"> </span><span class="n">name</span><span class="p">,</span>
+<span class="w">       </span><span class="n">formatReadableSize</span><span class="p">(</span><span class="n">data_compressed_bytes</span><span class="p">)</span><span class="w">   </span><span class="k">AS</span><span class="w"> </span><span class="n">on_disk</span><span class="p">,</span>
+<span class="w">       </span><span class="n">formatReadableSize</span><span class="p">(</span><span class="n">data_uncompressed_bytes</span><span class="p">)</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">raw</span>
+<span class="k">FROM</span><span class="w"> </span><span class="k">system</span><span class="p">.</span><span class="n">columns</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="k">database</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'shop'</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'payments'</span>
+<span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">data_compressed_bytes</span><span class="w"> </span><span class="k">DESC</span><span class="p">;</span>
+</code></pre>
+<p>Two things to take from that. A query that sums <code>amount</code> reads 250 MiB of about 3,400, roughly <strong>7%</strong> of the table. And one column that nobody queries, a random identifier added by a copying tool, uses <strong>over 80%</strong> of the space. Randomness is the enemy of compression. It also shows why <code>SELECT *</code> is an expensive habit: in a row store it costs little extra, and in a column store it forces every column to be read.</p>
+<h2 id="3-clickhouse-mergetree-and-the-sorting-key">3. ClickHouse: MergeTree and the sorting key</h2>
+<p>ClickHouse stores most tables in an engine family called <strong>MergeTree</strong>. How it works explains all its surprises.</p>
+<ol>
+<li>Each insert writes a new sorted chunk on disk, called a <strong>part</strong>. Existing parts are never edited.</li>
+<li>In the background, small parts are <strong>merged</strong> into bigger ones. This is the &quot;merge&quot; in the name.</li>
+<li>Rows inside a part are sorted by the table's <strong><code>ORDER BY</code> key</strong>, and grouped in blocks of 8,192 rows (by default) called <strong>granules</strong>.</li>
+<li>The index stores the key only for <em>the first row of each granule</em>. It is a <strong>sparse</strong> index, small enough to keep in memory. It finds the right granules, and then those are read whole.</li>
+</ol>
+<p>So insert many rows at once (thousands of single-row inserts make thousands of parts), and choose the sorting key to match your filters. There is no row-level index to rescue a bad choice.</p>
+<h3 id="the-sorting-key-working-and-not-working">The sorting key, working and not working</h3>
+<p>Suppose a copying tool declared <code>id</code> as nullable. Sorting keys normally may not be nullable, so someone sorted the table by the expression <code>assumeNotNull(id)</code>. <code>EXPLAIN indexes = 1</code> reports how many granules a query has to read, without running it:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Filter</th>
+<th>Granules read (illustrative)</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>WHERE assumeNotNull(id) = 1</code></td>
+<td>1 of 12,000</td>
+<td>Index used</td>
+</tr>
+<tr>
+<td><code>WHERE customer_id = 1</code></td>
+<td>12,000 of 12,000</td>
+<td>Not in the key: full scan</td>
+</tr>
+<tr>
+<td><code>WHERE id = 1</code></td>
+<td>12,000 of 12,000</td>
+<td><strong>Full scan, although the table is &quot;sorted by id&quot;</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>The third row is the interesting one. The key is an <em>expression</em>, and the optimiser may not recognise plain <code>id</code> as the same thing. Write the filter the way the key is written, and check with <code>EXPLAIN</code>. Better still, declare <code>id</code> as not null.</p>
+<h3 id="partitions-are-for-deleting-not-for-speed">Partitions are for deleting, not for speed</h3>
+<p>A <strong>partition</strong> splits a table into separate groups of parts, usually by month, so that old data can be dropped instantly and queries filtering on that column can skip whole groups. The trap is <em>which</em> date. Raw tables written by copying tools are often partitioned by the time the row was <strong>copied</strong>. After a one-off bulk load, ten years of orders sit in a single partition, and a filter on <code>created_at</code>, the business date, skips nothing.</p>
+<h3 id="engines-to-know">Engines to know</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Engine</th>
+<th>What merging does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>MergeTree</code></td>
+<td>Nothing extra; keeps every row</td>
+</tr>
+<tr>
+<td><code>ReplacingMergeTree</code></td>
+<td>Keeps the newest row per key, <strong>eventually</strong></td>
+</tr>
+<tr>
+<td><code>SummingMergeTree</code>, <code>AggregatingMergeTree</code></td>
+<td>Combine rows with the same key, eventually</td>
+</tr>
+<tr>
+<td>Materialized view</td>
+<td>Not a saved query: a trigger that runs on each insert</td>
+</tr>
+<tr>
+<td>View</td>
+<td>A saved query</td>
+</tr>
+</tbody>
+</table></div>
+<p>The prefix <code>Replicated</code> means copies on several servers are kept in step.</p>
+<h2 id="4-cdc-copying-a-database-that-never-stops-changing">4. CDC: copying a database that never stops changing</h2>
+<p>How do you keep the copy fresh? The simple way is to re-copy everything nightly. It is slow, and a day stale. The next idea, &quot;copy rows where <code>updated_at</code> is newer than last time&quot;, misses deletes and any write that forgets to touch that column.</p>
+<p><strong>Change data capture</strong> (CDC) reads the database's own diary. A MySQL server with binary logging on writes each change to its <strong>binary log</strong> (binlog), which replicas already use to follow along. A CDC tool such as Debezium or Airbyte pretends to be a replica, reads the log, and turns each entry into an event.</p>
+<figure><img src="../images/lesson-15-2.svg" alt="CDC pipeline from MySQL binlog through a CDC tool to an append-only log table, a materialized view and a deduplicated table" /><figcaption>A change becomes a new row. Turning versions back into a current state is the reader's job, or an engine's.</figcaption></figure>
+<p>In this layout, one source table becomes three objects: a raw log, a materialized view that tidies it, and the final table. The source needs a few settings:</p>
+<pre><code class="language-ini"><span class="k">[mysqld]</span>
+<span class="na">log_bin</span><span class="w">                    </span><span class="o">=</span><span class="w"> </span><span class="s">binlog</span>
+<span class="na">binlog_format</span><span class="w">              </span><span class="o">=</span><span class="w"> </span><span class="s">ROW</span><span class="w">        </span><span class="c1"># whole rows, not SQL text</span>
+<span class="na">binlog_row_image</span><span class="w">           </span><span class="o">=</span><span class="w"> </span><span class="s">FULL</span>
+<span class="na">binlog_expire_logs_seconds</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">604800</span><span class="w">     </span><span class="c1"># 7 days: your window to recover</span>
+</code></pre>
+<h3 id="why-a-cdc-table-must-be-deduplicated">Why a CDC table must be deduplicated</h3>
+<p>The log receives a row for every <em>change</em>, so one business record appears many times. Add up <code>amount</code> from it and you count each order once per update. Duplicates also come from the pipeline itself: after a crash it replays from its last checkpoint, which delivers some events twice. This is <strong>at-least-once</strong> delivery, the same promise Kafka usually makes, and it is the right choice, because a duplicate can be removed and a missing row cannot be invented.</p>
+<p>Removing duplicates always needs two things: a <strong>key</strong> (which rows are the same record?) and an <strong>order</strong> (which version is newest?).</p>
+<pre><code class="language-sql"><span class="c1">-- portable: works on most warehouses</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="p">(</span>
+<span class="w">  </span><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="p">,</span><span class="w"> </span><span class="n">row_number</span><span class="p">()</span><span class="w"> </span><span class="n">OVER</span><span class="w"> </span><span class="p">(</span><span class="n">PARTITION</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">change_position</span><span class="w"> </span><span class="k">DESC</span><span class="p">)</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">rn</span>
+<span class="w">  </span><span class="k">FROM</span><span class="w"> </span><span class="n">raw_payments_log</span>
+<span class="p">)</span><span class="w"> </span><span class="n">t</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">rn</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="n">is_deleted</span><span class="p">;</span><span class="w">     </span><span class="c1">-- dedupe FIRST, then drop deletes</span>
+</code></pre>
+<p>The order of the last two steps matters. If you drop the delete markers before ranking, the version <em>before</em> the delete becomes the newest one, and deleted rows come back to life. Order by the log position rather than by a timestamp where you can; two changes may share a second.</p>
+<p>In ClickHouse the engine does it. The materialized view computes a version and a delete flag, and the target table uses them:</p>
+<pre><code class="language-sql"><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">shop</span><span class="p">.</span><span class="n">payments</span><span class="w"> </span><span class="p">(</span>
+<span class="w">  </span><span class="n">id</span><span class="w"> </span><span class="n">UInt64</span><span class="p">,</span><span class="w"> </span><span class="n">amount</span><span class="w"> </span><span class="nb">Decimal</span><span class="p">(</span><span class="mi">12</span><span class="p">,</span><span class="mi">2</span><span class="p">),</span><span class="w"> </span><span class="n">created_at</span><span class="w"> </span><span class="n">DateTime64</span><span class="p">(</span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="s1">'UTC'</span><span class="p">),</span>
+<span class="w">  </span><span class="n">_version</span><span class="w"> </span><span class="n">UInt64</span><span class="p">,</span><span class="w"> </span><span class="n">_is_deleted</span><span class="w"> </span><span class="n">UInt8</span>
+<span class="p">)</span><span class="w"> </span><span class="n">ENGINE</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ReplacingMergeTree</span><span class="p">(</span><span class="n">_version</span><span class="p">,</span><span class="w"> </span><span class="n">_is_deleted</span><span class="p">)</span>
+<span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">id</span><span class="p">;</span>
+</code></pre>
+<h3 id="eventually-is-doing-a-lot-of-work">&quot;Eventually&quot; is doing a lot of work</h3>
+<p>ReplacingMergeTree removes duplicates <em>when parts happen to merge</em>. Until then, they are there. Illustrative counts for one table:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>What is counted</th>
+<th>Rows</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Append-only log</td>
+<td>120,000,000</td>
+<td>Every version</td>
+</tr>
+<tr>
+<td>Main table, as stored (<code>SETTINGS final = 0</code>)</td>
+<td>104,000,000</td>
+<td>Partly merged</td>
+</tr>
+<tr>
+<td>Distinct IDs in the main table</td>
+<td>100,000,000</td>
+<td>4 million stale versions still present</td>
+</tr>
+<tr>
+<td><code>count()</code> with <code>FINAL</code></td>
+<td>100,000,000</td>
+<td>Correct (if nothing has been deleted)</td>
+</tr>
+</tbody>
+</table></div>
+<p>That is <strong>4% too many rows</strong> if you read the table naively. <code>FINAL</code> merges versions at query time: slower and correct. The same thing can be switched on for a whole account with the setting <code>final = 1</code>, which is safe but hidden: <strong>the same query, run by a different account, may return a different total.</strong> When two people's numbers disagree by a few per cent, check this first.</p>
+<blockquote class="trap">
+<p><strong>Trap: a duplicate does not look like an error.</strong> Nothing fails. The total is merely a little too high, which looks like a good month. Test every new query with <code>count()</code> against <code>uniqExact(id)</code>. If they differ, you are counting versions.</p>
+</blockquote>
+<h2 id="5-time-zones-the-nine-hour-mystery">5. Time zones: the nine-hour mystery</h2>
+<p>This is one of the most common wrong numbers in analytics. Picture a shop in Tokyo (UTC+9, no daylight saving). Run this on its warehouse:</p>
+<pre><code class="language-sql"><span class="k">SELECT</span><span class="w"> </span><span class="n">now</span><span class="p">(),</span><span class="w"> </span><span class="k">max</span><span class="p">(</span><span class="n">created_at</span><span class="p">),</span><span class="w"> </span><span class="k">max</span><span class="p">(</span><span class="n">change_committed_at</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">raw_payments_log</span><span class="p">;</span>
+</code></pre>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Result</th>
+<th>What it is</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>now()</code></td>
+<td>10:00:00</td>
+<td>The server's clock, in UTC</td>
+</tr>
+<tr>
+<td><code>max(change_committed_at)</code></td>
+<td>09:55:00</td>
+<td>When the newest change was committed, in UTC. Five minutes of lag</td>
+</tr>
+<tr>
+<td><code>max(created_at)</code></td>
+<td>18:55:00</td>
+<td>The same moment, in Tokyo time, <strong>with no label</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>The newest payment was apparently created nine hours <em>in the future</em>. It was not. A MySQL <code>DATETIME</code> stores digits without a zone. The application writes Tokyo time into it, the copying tool copies the digits, and the warehouse, whose clock is UTC, reads them as UTC.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>What you write</th>
+<th>What goes wrong</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>created_at &gt; now() - INTERVAL 1 HOUR</code></td>
+<td>Returns about 10 hours of rows</td>
+</tr>
+<tr>
+<td><code>created_at &gt; copied_at</code></td>
+<td>Seems to find rows copied before they existed</td>
+</tr>
+<tr>
+<td><code>toDate(created_at)</code></td>
+<td><strong>Correct</strong>, by luck: the digits are already local</td>
+</tr>
+<tr>
+<td><code>toDate(created_at, 'Asia/Tokyo')</code></td>
+<td>Shifts a second time: everything after 15:00 lands on the next day</td>
+</tr>
+<tr>
+<td>Converting to local time &quot;to be safe&quot;</td>
+<td>The same double shift</td>
+</tr>
+</tbody>
+</table></div>
+<p>Worse, it is often not uniform. Audit a large warehouse and you may find all of these:</p>
+<ul>
+<li>Columns holding local time, written by local applications.</li>
+<li>Columns holding true UTC, written by systems that use UTC.</li>
+<li>Columns holding <strong>both</strong>, depending on which program wrote the row.</li>
+<li>MySQL <code>TIMESTAMP</code> columns that are UTC when they came from the binlog and local when they came from the first snapshot, because the snapshot used the session's zone.</li>
+</ul>
+<p><strong>The same column can be right or wrong depending on when and how that row was copied.</strong></p>
+<blockquote class="rule">
+<p><strong>Rule: how to test a timestamp column.</strong> Find the newest value and compare it with the server clock: <code>SELECT now(), max(col)</code>. About equal means UTC. Ahead or behind by your local offset means unlabelled local time. It takes ten seconds and should come before any date filter.</p>
+</blockquote>
+<p>To prevent it: store instants in UTC, carry the zone in the type (<code>DateTime64(3, 'UTC')</code>), and convert only for display. And never just relabel an existing column: in ClickHouse, changing a column's zone changes how it is <em>shown</em> and keeps the error underneath. In zones with daylight saving it is worse still, since the offset itself changes twice a year and one hour each autumn is ambiguous.</p>
+<h2 id="6-lakes-lakehouses-and-spark">6. Lakes, lakehouses and Spark</h2>
+<h3 id="etl-and-elt">ETL and ELT</h3>
+<p><strong>ETL</strong> means extract, transform, load: clean the data, then store it. <strong>ELT</strong> swaps the last two: store it raw, then clean it inside the warehouse. ELT won because storage became cheap, and for a better reason: <strong>when your transformation has a bug, you still have the raw data and can run it again.</strong> The append-only log tables above are exactly that.</p>
+<p>A common layout names the stages: <strong>bronze</strong> (raw, as it arrived), <strong>silver</strong> (deduplicated, typed, corrected), <strong>gold</strong> (business-ready totals). Dedupe and time-zone repair belong in silver, once, so that every analyst does not rediscover them.</p>
+<h3 id="data-lake-then-lakehouse">Data lake, then lakehouse</h3>
+<p>A <strong>data lake</strong> is files (usually Parquet, a columnar format) in cheap object storage. Any engine can read them. But files alone have no transactions: a reader can see a half-written job, and changing one row means rewriting a file.</p>
+<p>A <strong>lakehouse</strong> adds a transaction log next to the files. <strong>Delta Lake</strong> and <strong>Apache Iceberg</strong> are two such formats. In Delta, each commit writes a small JSON record: &quot;add these files, remove those&quot;. Readers start from the log, so they see either all of a commit or none. That one idea gives atomic writes, <code>MERGE</code> (update or insert), and <em>time travel</em>: reading the table as it was last Tuesday, as long as the old files have not been cleaned up. Databricks is a managed platform that runs Spark over Delta tables; you can also run open-source Spark over the same files.</p>
+<h3 id="spark-in-five-minutes">Spark in five minutes</h3>
+<p>Spark runs a query across many machines. It cuts the data into <strong>partitions</strong> and gives each one to a worker as a task. One word decides whether a job is fast:</p>
+<ul>
+<li><strong>Narrow</strong> work needs only its own partition: filter, map, select. It runs in parallel, freely.</li>
+<li><strong>Wide</strong> work needs rows that live elsewhere: <code>GROUP BY</code>, <code>JOIN</code>, <code>DISTINCT</code>. All rows with the same key must meet on one machine, so data is sent across the network. This is a <strong>shuffle</strong>, and it is usually where the time goes.</li>
+</ul>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Likely cause</th>
+<th>Fix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>199 tasks finish, 1 runs for an hour</td>
+<td><strong>Skew</strong>: one key has most of the rows</td>
+<td>Handle the hot key apart, or split it with a random suffix</td>
+</tr>
+<tr>
+<td>Join is slow, one side is small</td>
+<td>Both sides shuffled</td>
+<td>Broadcast the small side to every worker</td>
+</tr>
+<tr>
+<td>Thousands of tiny files</td>
+<td>Too many small writes</td>
+<td>Compact (<code>OPTIMIZE</code>)</td>
+</tr>
+<tr>
+<td>Out of memory on the driver</td>
+<td><code>collect()</code> pulled everything to one machine</td>
+<td>Aggregate first; write the result to a table</td>
+</tr>
+</tbody>
+</table></div>
+<p>Skew is worth pausing on. If a shop has one wholesale customer who places half of all orders, then grouping by customer sends half the data to one worker, and adding machines does not help.</p>
+<h3 id="bi-tools">BI tools</h3>
+<p>A tool such as <strong>Metabase</strong> sits on top: people build charts, it writes the SQL. Understand three things about it. It can <em>cache</em>, so a refreshed page may show old results. It usually runs queries as <em>one shared account</em>, so it has that account's settings (remember <code>final = 1</code>). And a saved question is production code that nobody reviewed. When a dashboard looks wrong, open its SQL before you suspect the pipeline.</p>
+<h2 id="7-a-stream-feeding-an-aggregate">7. A stream feeding an aggregate</h2>
+<p>Not all derived data is made in the warehouse. Sometimes a service keeps a running total itself. Follow one number, daily sales, from the customer to a chart:</p>
+<ol>
+<li>An order is placed; an event goes to the Kafka topic <code>orders</code>.</li>
+<li>A consumer in group <code>sales-totals</code> reads it and updates MySQL table <code>daily_sales</code>.</li>
+<li>The change is written to the MySQL binlog.</li>
+<li>The CDC tool copies it into the warehouse table <code>daily_sales_log</code>.</li>
+<li>A materialized view feeds <code>daily_sales</code>, which dashboards query.</li>
+</ol>
+<p>Five hops, five places to stop.</p>
+<figure><img src="../images/lesson-15-3.svg" alt="Illustrative bar chart of rows per day: about a thousand on days 1 to 3, none on days 4 to 13, resuming on day 14" /><figcaption>Illustrative data. The grey block is the gap.</figcaption></figure>
+<h3 id="worked-example-the-quiet-ten-days">Worked example: the quiet ten days</h3>
+<p><strong>What happens.</strong> On day 4 the invented shop moves to a fresh Kafka cluster. The consumer group has no saved position there, and its configuration says <code>auto.offset.reset=none</code>: &quot;if I have no saved position, refuse to guess&quot;. It throws an exception on every start. <a href="11-kafka.html">Lesson 11</a> covers that mechanism.</p>
+<p><strong>What it means for the platform.</strong> Look at hops 3, 4 and 5. They are perfectly healthy for the whole gap. CDC faithfully copies <em>nothing happening</em>. No error appears anywhere in the data platform, because <strong>the absence of new rows is indistinguishable from a quiet day</strong> unless someone checks.</p>
+<p><strong>What is lost.</strong> Suppose Kafka keeps five days of messages and the gap lasts ten. When the consumer restarts on day 14, only the last five days can be replayed. The rest must be rebuilt from another source, if there is one.</p>
+<blockquote class="rule">
+<p><strong>Rule: retention sets the deadline for noticing.</strong> A stream that stops for longer than its retention loses data for good. An alert on <strong>freshness</strong> (newest row older than two hours) turns ten days into one afternoon.</p>
+</blockquote>
+<h2 id="8-where-it-bites-the-history-that-disappeared">8. Where it bites: the history that &quot;disappeared&quot;</h2>
+<h3 id="worked-example-the-missing-years">Worked example: the missing years</h3>
+<p>An accountant at the shop needs payments from three years ago.</p>
+<ol>
+<li><strong>The admin page says &quot;No payments&quot;.</strong> Old rows were archived from the live database. The page reports their absence as if nothing had ever happened.</li>
+<li>An engineer finds a warehouse table that should hold them, but it was dropped in a clean-up. <strong>Conclusion: the history is gone.</strong></li>
+<li><strong>The conclusion is wrong.</strong> The raw CDC log, the bronze layer, still has every change.</li>
+<li>Using it takes every idea in this lesson: keep the latest version per <code>id</code>, drop deleted rows, correct the time zone.</li>
+<li><strong>The proof:</strong> for a recent month that exists in <em>both</em> places, the rebuilt rows and the live database agree on IDs and totals. Only then is the old data handed over.</li>
+</ol>
+<p>Three lessons. <strong>&quot;No rows&quot; from one copy means &quot;not in this copy&quot;.</strong> Look in the raw layer before declaring data lost; it is the least tidy and the most complete. <strong>Reconcile before you deliver</strong>: an untested extract from a CDC log is far more likely to be wrong than right. And <strong>know where each copy begins</strong>: a chart of &quot;payments since launch&quot;, built on a copy that starts last year, shows spectacular growth, and it is fiction.</p>
+<h3 id="when-the-source-moves-cdc-breaks">When the source moves, CDC breaks</h3>
+<p>A CDC reader's bookmark is a position in one particular server's log. Move the database to a new server and a file-and-offset bookmark means nothing; the reader fails, or worse, reads from the wrong place. GTIDs (global transaction IDs) help, because they mean the same thing on every server in the replication chain, but the reader must be configured to use them.</p>
+<p>Put &quot;re-point every downstream reader&quot; on the cutover checklist (<a href="16-cloud-migrations.html">Lesson 16</a>). And keep binlogs long enough to recover: if the pipeline breaks on a Friday evening, two days of retention is not enough.</p>
+<h2 id="9-practice">9. Practice</h2>
+<p><strong>Q1.</strong> Your ClickHouse revenue total is 4% above the MySQL total for the same month. Name three explanations, in the order you would check them.</p>
+<details><summary>Reasoning</summary>
+<p>(1) Stale versions: compare <code>count()</code> with <code>uniqExact(id)</code>, and check whether your account has <code>final</code> on. (2) Deleted rows still counted: check for a filter on the delete flag. (3) Time-zone edges: a few hours at the month's start and end moved between months. That shifts rows rather than adding them, so it usually gives a small difference in either direction. A steady excess points to (1) or (2).</p>
+</details>
+<p><strong>Q2.</strong> You need &quot;orders in the last hour&quot; from a column that holds unlabelled Tokyo time on a UTC server. Write the filter.</p>
+<details><summary>Reasoning</summary>
+<p><code>created_at &gt; now() + INTERVAL 9 HOUR - INTERVAL 1 HOUR</code>. You move the <em>clock</em> into the column's world rather than converting the column, which also lets the index and partitions work. Check it by running <code>SELECT max(created_at), now() + INTERVAL 9 HOUR</code>: they should be within your copying lag.</p>
+</details>
+<p><strong>Q3.</strong> A table is <code>ORDER BY (customer_id, created_at)</code>. Which are fast: (a) one customer, all time; (b) all customers, today; (c) one customer, today?</p>
+<details><summary>Reasoning</summary>
+<p>(a) and (c) are fast, because the rows are stored together under the first key column. (b) is slow: today's rows are scattered, a few per customer, through the whole table. It works like a phone book sorted by surname, then first name; finding everyone called &quot;Anna&quot; means reading all of it. Partitioning by month, or a second table sorted by date, would help (b).</p>
+</details>
+<p><strong>Q4.</strong> The pipeline dashboard is entirely green. How would you discover the gap in section 7 on its first day?</p>
+<details><summary>Reasoning</summary>
+<p>Check data, not processes. Three cheap tests: <em>freshness</em> (newest row is younger than two hours), <em>volume</em> (today's count is within, say, half to double the same weekday last week) and <em>reconciliation</em> (this table's total against an independent source). Any one of them would fire on day 4.</p>
+</details>
+<h2 id="10-cheat-sheet">10. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Task</th>
+<th>How</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Is a CDC table duplicated?</td>
+<td><code>SELECT count(), uniqExact(id) FROM t</code></td>
+</tr>
+<tr>
+<td>Force deduplication</td>
+<td><code>SELECT … FROM t FINAL</code> (slower; correct)</td>
+</tr>
+<tr>
+<td>Is it on already?</td>
+<td><code>SELECT name, value FROM system.settings WHERE name = 'final'</code></td>
+</tr>
+<tr>
+<td>Will my filter use the index?</td>
+<td><code>EXPLAIN indexes = 1 SELECT …</code> and look at Granules</td>
+</tr>
+<tr>
+<td>What is the sorting key?</td>
+<td><code>SELECT sorting_key, partition_key FROM system.tables WHERE name = 't'</code></td>
+</tr>
+<tr>
+<td>Which columns cost the most?</td>
+<td><code>system.columns</code>, ordered by <code>data_compressed_bytes</code></td>
+</tr>
+<tr>
+<td>Is it fresh?</td>
+<td><code>SELECT now(), max(copied_at) FROM t_log</code></td>
+</tr>
+<tr>
+<td>Which zone is this column?</td>
+<td><code>SELECT now(), max(col)</code>: equal = UTC, off by your offset = local</td>
+</tr>
+<tr>
+<td>Newest version per key</td>
+<td><code>row_number() OVER (PARTITION BY key ORDER BY version DESC) = 1</code>, then drop deletes</td>
+</tr>
+<tr>
+<td>Find a missing day</td>
+<td><code>SELECT day, count() … GROUP BY day ORDER BY day</code>, and read the <em>dates</em></td>
+</tr>
+<tr>
+<td>Before trusting any total</td>
+<td>Reconcile one small, known case by hand</td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="14-resilience-patterns.html"><small>Previous</small>Resilience patterns</a><a class="nx" href="16-cloud-migrations.html"><small>Next</small>Cloud migrations: moving a running system</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-the-layout-decides-which-questions-are-cheap">1. The one idea: the layout decides which questions are cheap</a></li><li><a href="#2-why-columnar-storage-compresses-so-well">2. Why columnar storage compresses so well</a></li><li><a href="#3-clickhouse-mergetree-and-the-sorting-key">3. ClickHouse: MergeTree and the sorting key</a></li><li><a href="#4-cdc-copying-a-database-that-never-stops-changing">4. CDC: copying a database that never stops changing</a></li><li><a href="#5-time-zones-the-nine-hour-mystery">5. Time zones: the nine-hour mystery</a></li><li><a href="#6-lakes-lakehouses-and-spark">6. Lakes, lakehouses and Spark</a></li><li><a href="#7-a-stream-feeding-an-aggregate">7. A stream feeding an aggregate</a></li><li><a href="#8-where-it-bites-the-history-that-disappeared">8. Where it bites: the history that &quot;disappeared&quot;</a></li><li><a href="#9-practice">9. Practice</a></li><li><a href="#10-cheat-sheet">10. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

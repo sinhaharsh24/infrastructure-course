@@ -1,0 +1,451 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Resilience patterns · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html" aria-current=page><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 14 of 16 · about 20 min</p><h1 id="resilience-patterns">Resilience patterns</h1>
+<p>A dependency that is down costs you an error. A dependency that is <em>slow</em> can cost you the whole service, because every caller waits while holding a thread. Resilience is the discipline of deciding, in advance, how long you will wait, how often you will try again, how much you will let pile up and what you will say instead. One rule sits above the others: <strong>a timeout does not mean &quot;it failed&quot;. It means &quot;you don't know&quot;.</strong></p>
+<h2 id="1-the-one-idea-slow-is-worse-than-down">1. The one idea: slow is worse than down</h2>
+<p>You have written code that calls another service over HTTP. It helps to know what a thread is (<a href="02-processes-vms-containers.html">lesson 02</a>) and what a connection and a 503 are (<a href="01-request-path.html">lesson 01</a>).</p>
+<p>Suppose a web server has 40 request threads, so one instance can work on 40 requests at once. How many requests per second is that? It depends entirely on how long each takes:</p>
+<blockquote class="note">
+<p>throughput ceiling = threads ÷ seconds per request</p>
+</blockquote>
+<ul>
+<li>At 50 ms per request: 40 ÷ 0.05 = <strong>800 requests/s</strong>.</li>
+<li>One dependency slows, and requests now take 5 s: 40 ÷ 5 = <strong>8 requests/s</strong>.</li>
+</ul>
+<p>Nothing crashed and no error was logged, but the service lost 99% of its capacity. The relationship is <strong>Little's law</strong>: work in progress = arrival rate × time each takes. If the dependency had been <em>down</em> and refusing connections, each request would have failed in a millisecond and the other 39 threads would never have noticed.</p>
+<p>Then it spreads. The service in front of you now sees <em>you</em> as slow, and its threads fill too. This is a <strong>cascading failure</strong>.</p>
+<figure><img src="../images/lesson-14-1.svg" alt="A slow dependency fills the threads of each caller in turn; four controls sit at each hop: timeout, bulkhead, breaker and fallback" /><figcaption>Every pattern in this lesson answers one of four questions: how long, how many, how often, and what instead.</figcaption></figure>
+<blockquote class="rule">
+<p><strong>Rule: bound every wait.</strong> Any line of code that can wait (a network call, a lock, a queue, a connection from a pool) needs an explicit limit. If you cannot say what the limit is, look up the default. It is very often &quot;for ever&quot;.</p>
+</blockquote>
+<h2 id="2-timeouts-connect-read-and-total">2. Timeouts: connect, read and total</h2>
+<p>&quot;The timeout&quot; is really several, one for each thing you can wait for:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Timeout</th>
+<th>Bounds the wait for</th>
+<th>Sensible value inside a data centre</th>
+<th>If you forget it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Pool / checkout</td>
+<td>A free connection from your own pool</td>
+<td>100–1000 ms</td>
+<td>Often infinite. Threads queue inside your own process.</td>
+</tr>
+<tr>
+<td>Connect</td>
+<td>The TCP handshake</td>
+<td>100–1000 ms. It is one round trip.</td>
+<td>The OS gives up after roughly two minutes</td>
+</tr>
+<tr>
+<td>Read (socket)</td>
+<td>A <em>gap</em> with no bytes arriving</td>
+<td>Above the dependency's p99</td>
+<td>Java's default is infinite</td>
+</tr>
+<tr>
+<td>Total (deadline)</td>
+<td>The whole operation, retries included</td>
+<td>What the user will tolerate</td>
+<td>Nothing bounds the sum of the others</td>
+</tr>
+</tbody>
+</table></div>
+<p>Three things people get wrong:</p>
+<p><strong>A read timeout is not a total timeout.</strong> It limits the silence between two pieces of data. A server that sends one byte every 9 seconds never trips a 10-second read timeout, so a &quot;10-second&quot; call can take an hour. Only a deadline stops that.</p>
+<p><strong>Set connect much lower than read.</strong> A healthy connect takes a millisecond or two on a local network. Waiting 30 s for one only tells you late what you could have known early. A slow <em>read</em> may be real work.</p>
+<p><strong>Inner timeouts must be shorter than outer ones.</strong> If your caller gives up at 3 s and you wait 10 s for your database, you spend 7 s working for someone who has left.</p>
+<h3 id="a-good-one-to-copy-a-real-deadline">A good one to copy: a real deadline</h3>
+<p>Give the operation one budget and derive everything from what is <em>left</em>. Modern Java clients do this for you:</p>
+<pre><code class="language-java"><span class="n">HttpClient</span><span class="w"> </span><span class="n">client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">HttpClient</span><span class="p">.</span><span class="na">newBuilder</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">connectTimeout</span><span class="p">(</span><span class="n">Duration</span><span class="p">.</span><span class="na">ofMillis</span><span class="p">(</span><span class="mi">500</span><span class="p">))</span><span class="w">      </span><span class="c1">// built once, shared</span>
+<span class="w">    </span><span class="p">.</span><span class="na">build</span><span class="p">();</span>
+
+<span class="n">HttpRequest</span><span class="w"> </span><span class="n">req</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">HttpRequest</span><span class="p">.</span><span class="na">newBuilder</span><span class="p">(</span><span class="n">uri</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">timeout</span><span class="p">(</span><span class="n">Duration</span><span class="p">.</span><span class="na">ofSeconds</span><span class="p">(</span><span class="mi">3</span><span class="p">))</span><span class="w">              </span><span class="c1">// until the response headers arrive</span>
+<span class="w">    </span><span class="p">.</span><span class="na">build</span><span class="p">();</span>
+
+<span class="n">client</span><span class="p">.</span><span class="na">sendAsync</span><span class="p">(</span><span class="n">req</span><span class="p">,</span><span class="w"> </span><span class="n">BodyHandlers</span><span class="p">.</span><span class="na">ofString</span><span class="p">())</span>
+<span class="w">    </span><span class="p">.</span><span class="na">orTimeout</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="n">TimeUnit</span><span class="p">.</span><span class="na">SECONDS</span><span class="p">);</span><span class="w">             </span><span class="c1">// the whole operation, body included</span>
+</code></pre>
+<p>On an older client with only connect and read timeouts, compute <code>remaining = deadline - now</code> before each step, and start a watchdog that closes the connection when the time is up.</p>
+<h3 id="a-subtle-one-to-avoid-n-timeouts-in-a-row">A subtle one to avoid: N timeouts in a row</h3>
+<p>Three ways to run several tasks with a time limit. They look alike:</p>
+<pre><code class="language-java"><span class="c1">// 1. each wait gets the FULL timeout</span>
+<span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="n">Future</span><span class="o">&lt;?&gt;</span><span class="w"> </span><span class="n">f</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="n">futures</span><span class="p">)</span><span class="w"> </span><span class="n">results</span><span class="p">.</span><span class="na">add</span><span class="p">(</span><span class="n">f</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="mi">400</span><span class="p">,</span><span class="w"> </span><span class="n">MILLISECONDS</span><span class="p">));</span>
+
+<span class="c1">// 2. each wait gets what is LEFT</span>
+<span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="n">Future</span><span class="o">&lt;?&gt;</span><span class="w"> </span><span class="n">f</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="n">futures</span><span class="p">)</span>
+<span class="w">    </span><span class="n">results</span><span class="p">.</span><span class="na">add</span><span class="p">(</span><span class="n">f</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="n">Math</span><span class="p">.</span><span class="na">max</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="n">deadline</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="n">System</span><span class="p">.</span><span class="na">currentTimeMillis</span><span class="p">()),</span><span class="w"> </span><span class="n">MILLISECONDS</span><span class="p">));</span>
+
+<span class="c1">// 3. one limit for all, and unfinished tasks are CANCELLED</span>
+<span class="n">executor</span><span class="p">.</span><span class="na">invokeAll</span><span class="p">(</span><span class="n">tasks</span><span class="p">,</span><span class="w"> </span><span class="mi">400</span><span class="p">,</span><span class="w"> </span><span class="n">MILLISECONDS</span><span class="p">);</span>
+</code></pre>
+<p>With the first, five slow tasks at 400 ms can take 2 s, not 400 ms. The first two also share a quieter problem: when <code>get()</code> times out, <em>you</em> stop waiting but <em>the task keeps running</em> and still occupies a pool thread. Under a slow dependency, abandoned tasks fill the pool even though every caller left on time. Cancel what you abandon, and remember that cancelling only interrupts: a task blocked on an old-style socket read may ignore it, so it needs its own timeout too.</p>
+<h2 id="3-retries-backoff-jitter-and-storms">3. Retries, backoff, jitter and storms</h2>
+<p>Many failures are brief: a pod being replaced, a dropped packet. Trying again fixes them. But a retry is also <em>extra load sent to something that is already struggling</em>. Used carelessly, it turns a wobble into an outage.</p>
+<ul>
+<li><strong>Backoff</strong>: wait before retrying, and longer each time (1 s, 2 s, 4 s). Gives the dependency room to recover.</li>
+<li><strong>Jitter</strong>: make the wait random. If 1,000 calls fail together and all wait exactly 1 s, they return together, as a hammer. Random delays spread them out.</li>
+<li><strong>Cap</strong>: few attempts, a maximum wait, and all inside the total deadline.</li>
+<li><strong>Budget</strong>: allow retries only as a small share of traffic, say 10%. When everything is failing, retrying everything cannot help.</li>
+</ul>
+<h3 id="retries-multiply">Retries multiply</h3>
+<p>If A tries B 3 times, and B tries C 3 times, and C tries the database 3 times, one user request can become 3 × 3 × 3 = <strong>27</strong> database calls, at the moment the database can least take it. This is a <strong>retry storm</strong>. The cure is to retry at <em>one</em> layer, usually the one nearest the failure, and let the others pass the error up.</p>
+<blockquote class="trap">
+<p><strong>Trap: the retry that outlives its purpose.</strong> A checkout page asks for &quot;you may also like&quot; with a tight 500 ms timeout. Good. But the method also has <code>@Retryable(maxAttempts = 4)</code> with no backoff given, and Spring Retry's default is a fixed 1,000 ms. Worst case: 4 × 0.5 + 3 × 1 = <strong>5 seconds</strong> in the caller's thread, three of them pure sleep, for an optional widget. Always compute attempts × timeout + sleeps.</p>
+</blockquote>
+<p>A second Spring trap: retry works by wrapping the object in a proxy. A call from <em>inside the same class</em> skips the wrapper, so the retry never fires. The code looks protected and is not. The same applies to <code>@Transactional</code> and <code>@Async</code>.</p>
+<h3 id="what-to-retry">What to retry</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Result</th>
+<th>Did it happen?</th>
+<th>Retry?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Connection refused, DNS failure</td>
+<td>No. It never arrived.</td>
+<td>Yes, safely</td>
+</tr>
+<tr>
+<td>503, 429 (with <code>Retry-After</code>)</td>
+<td>Usually not</td>
+<td>Yes, after waiting as told</td>
+</tr>
+<tr>
+<td>400, 401, 403, 404, 422</td>
+<td>Rejected on purpose</td>
+<td>No. It will fail the same way.</td>
+</tr>
+<tr>
+<td>Read timeout, connection reset, 502, 504</td>
+<td>Unknown. It may have completed.</td>
+<td>Only if the operation is idempotent</td>
+</tr>
+</tbody>
+</table></div>
+<p>That last row is where money is lost. A read timeout says you stopped listening. The other side may have finished the work and been about to say so.</p>
+<h3 id="retries-inside-a-consumer">Retries inside a consumer</h3>
+<p>A Kafka consumer that sleeps between retries is not asking for more work. If it goes quiet for longer than <code>max.poll.interval.ms</code> (default 5 minutes), the broker removes it from the group. Ten attempts with backoff doubling from 1 s to a 30 s cap sleep for 151 s in total (1+2+4+8+16, then four of 30). That fits, but only if each attempt is also short. Choose the two numbers together, and leave a comment saying so.</p>
+<h2 id="4-idempotency-making-a-retry-safe">4. Idempotency: making a retry safe</h2>
+<p>An operation is <strong>idempotent</strong> if doing it twice has the same effect as doing it once. &quot;Set the balance to 50&quot; is. &quot;Subtract 50&quot; is not. Networks, queues, schedulers and users all repeat things, so you cannot prevent duplicates. You can only make them harmless.</p>
+<p>The standard tool is an <strong>idempotency key</strong>: the caller creates one ID for the <em>intent</em>, sends it with every attempt, and the receiver stores it under a unique constraint along with the result. A second arrival finds the key and returns the saved answer.</p>
+<pre><code class="language-sql"><span class="k">BEGIN</span><span class="p">;</span>
+<span class="w">  </span><span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">charge</span><span class="w"> </span><span class="p">(</span><span class="n">idempotency_key</span><span class="p">,</span><span class="w"> </span><span class="n">customer_id</span><span class="p">,</span><span class="w"> </span><span class="n">amount</span><span class="p">)</span>
+<span class="w">  </span><span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="o">?</span><span class="p">,</span><span class="w"> </span><span class="o">?</span><span class="p">,</span><span class="w"> </span><span class="o">?</span><span class="p">);</span><span class="w">                      </span><span class="c1">-- UNIQUE (idempotency_key)</span>
+<span class="w">  </span><span class="k">UPDATE</span><span class="w"> </span><span class="n">account</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">customer_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">?</span><span class="p">;</span>
+<span class="k">COMMIT</span><span class="p">;</span><span class="w">   </span><span class="c1">-- a duplicate fails on the INSERT; roll back, and the balance is untouched</span>
+</code></pre>
+<p>Three rules make it work:</p>
+<ul>
+<li><strong>The key names the intent, not the attempt and not the customer.</strong> A new ID per attempt protects nothing. An ID reused for next month's charge blocks a charge you wanted.</li>
+<li><strong>The check and the write must be one atomic step.</strong> &quot;Look whether it exists; if not, insert&quot; is a race: two callers can both look before either inserts. Let a unique constraint decide.</li>
+<li><strong>The receiver enforces it.</strong> Only the system that owns the state can see every path that changes it.</li>
+</ul>
+<p>Beware idempotency that is <em>partial</em>: a receiver that rejects repeats for some callers, or for some endpoints, is a guarantee that half the engineers will misremember. Make it universal, or document the gap loudly. And beside every retried write, leave a comment answering &quot;<strong>who removes the duplicate?</strong>&quot;</p>
+<h2 id="5-pools-bulkheads-and-backpressure">5. Pools, bulkheads and backpressure</h2>
+<p>A <strong>pool</strong> is a fixed set of expensive things (threads, database connections) that get reused. People think of pools as a speed trick. They are also a <em>limit</em>, and the limit is the part that protects you.</p>
+<h3 id="connection-pools-bigger-is-not-faster">Connection pools: bigger is not faster</h3>
+<p>A database with 16 cores can truly run about 16 CPU-bound queries at once. Give it 500 and it spends its time switching between them. Also multiply: 20 pods × 50 connections = 1,000. And every pool needs a checkout timeout, because some (c3p0, for example) wait for ever by default.</p>
+<pre><code class="language-yaml"><span class="c1"># Spring Boot with HikariCP</span>
+<span class="nt">spring</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">datasource</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">hikari</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">maximum-pool-size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">15</span>
+<span class="w">      </span><span class="nt">connection-timeout</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">500</span><span class="w">      </span><span class="c1"># ms to wait for a free connection</span>
+</code></pre>
+<h3 id="mismatched-pools">Mismatched pools</h3>
+<p>A pool feeds the next one. If the first is far larger than the second, the difference is a crowd waiting in a corridor. With 300 request threads in front of a 5-connection database pool, and a query on every request, at most 5 threads make progress; the other 295 hold memory and wait.</p>
+<p>Beware <strong>pool deadlock</strong> too. If a task on a pool submits sub-tasks to the same pool and waits, enough of them at once will fill every thread with waiters, and the work they wait for can never start. Use a separate pool for sub-tasks, or run the sub-task directly when you are already on a pool thread.</p>
+<h3 id="bulkheads">Bulkheads</h3>
+<p>A ship's hull is divided so that one hole does not sink it. In software: give each dependency its <em>own</em> limited share of threads, so a slow one can fill only its compartment. A semaphore is the simplest form. Here it protects the database when a cache misses:</p>
+<pre><code class="language-java"><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">dbFallback</span><span class="p">.</span><span class="na">tryAcquire</span><span class="p">())</span><span class="w"> </span><span class="p">{</span><span class="w">     </span><span class="c1">// full? do not wait, do not queue</span>
+<span class="w">    </span><span class="n">metrics</span><span class="p">.</span><span class="na">increment</span><span class="p">(</span><span class="s">"db_fallback_refused"</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span><span class="w">                    </span><span class="c1">// the caller treats this as "not available"</span>
+<span class="p">}</span>
+<span class="k">try</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="n">loadFromDatabase</span><span class="p">(</span><span class="n">id</span><span class="p">);</span><span class="w"> </span><span class="p">}</span>
+<span class="k">finally</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">dbFallback</span><span class="p">.</span><span class="na">release</span><span class="p">();</span><span class="w"> </span><span class="p">}</span>
+</code></pre>
+<p>Without it, a cache outage would send the entire cache's traffic to the database. With 20 permits, at most 20 calls per instance get through and the rest are refused at once.</p>
+<h3 id="backpressure-a-queue-is-a-promise">Backpressure: a queue is a promise</h3>
+<p>When work arrives faster than you finish it, it piles up. <strong>Backpressure</strong> tells the sender to slow down while the pile is still small. An unbounded queue does the reverse: it says yes to everything, delay grows, and by the time you reach an item its caller gave up long ago. You are now 100% busy on work nobody wants.</p>
+<blockquote class="trap">
+<p><strong>Trap: <code>Executors.newFixedThreadPool</code> has an unbounded queue.</strong> It limits threads but queues without limit until memory runs out. Build the bounded version yourself:</p>
+</blockquote>
+<pre><code class="language-java"><span class="k">new</span><span class="w"> </span><span class="n">ThreadPoolExecutor</span><span class="p">(</span><span class="mi">8</span><span class="p">,</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="n">SECONDS</span><span class="p">,</span>
+<span class="w">    </span><span class="k">new</span><span class="w"> </span><span class="n">ArrayBlockingQueue</span><span class="o">&lt;&gt;</span><span class="p">(</span><span class="mi">128</span><span class="p">),</span>
+<span class="w">    </span><span class="k">new</span><span class="w"> </span><span class="n">ThreadPoolExecutor</span><span class="p">.</span><span class="na">CallerRunsPolicy</span><span class="p">());</span>
+</code></pre>
+<p><code>AbortPolicy</code> refuses the task, which is right for optional work: catch the rejection and count it. <code>CallerRunsPolicy</code> makes the submitter do it, which slows the source: backpressure in one word.</p>
+<h2 id="6-breakers-rate-limits-shedding-degrading">6. Breakers, rate limits, shedding, degrading</h2>
+<h3 id="circuit-breaker-stop-asking">Circuit breaker: stop asking</h3>
+<p>If the last 20 calls failed, the 21st probably will too. A <strong>circuit breaker</strong> counts failures and, past a threshold, fails calls at once without sending them. That frees your threads and gives the dependency silence to recover in.</p>
+<figure><img src="../images/lesson-14-2.svg" alt="Circuit breaker states: closed to open on too many failures, open to half-open after a wait, half-open to closed on success or back to open on failure" /><figcaption>The half-open state matters: without it, every waiting caller rushes back at the same instant.</figcaption></figure>
+<pre><code class="language-yaml"><span class="nt">resilience4j.circuitbreaker.instances.recommendations</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">slidingWindowSize</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">20</span>
+<span class="w">  </span><span class="nt">minimumNumberOfCalls</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">20</span>
+<span class="w">  </span><span class="nt">failureRateThreshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">50</span><span class="w">                        </span><span class="c1"># percent</span>
+<span class="w">  </span><span class="nt">waitDurationInOpenState</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">30s</span>
+<span class="w">  </span><span class="nt">permittedNumberOfCallsInHalfOpenState</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span>
+</code></pre>
+<p>The simplest hand-made version, &quot;after one failure, use the backup for 60 s&quot;, is a breaker with a threshold of one and no half-open state. That is acceptable at low volume.</p>
+<p>Decide what counts as a failure. Timeouts and 5xx do. A 404 does not: the dependency is healthy, you asked for something missing.</p>
+<h3 id="rate-limiting-and-load-shedding">Rate limiting and load shedding</h3>
+<p><strong>Rate limiting</strong> caps what one <em>caller</em> may send: fairness. <strong>Load shedding</strong> refuses work because <em>you</em> are full, whoever asks: survival. Both answer <code>429</code> or <code>503</code> quickly. Serving 80% of users well beats serving 100% of them a timeout.</p>
+<p>The most common algorithm is the <strong>token bucket</strong>: a bucket refills at a steady rate, each request takes a token, and the bucket's size sets the allowed burst. nginx uses a close relative, the leaky bucket:</p>
+<pre><code class="language-nginx"><span class="k">limit_req_zone</span><span class="w"> </span><span class="nv">$http_x_forwarded_for</span><span class="w"> </span><span class="s">zone=api:10m</span><span class="w"> </span><span class="s">rate=10r/s</span><span class="p">;</span><span class="w">   </span><span class="c1"># flawed on purpose</span>
+<span class="k">limit_req</span><span class="w"> </span><span class="s">zone=api</span><span class="w"> </span><span class="s">burst=4</span><span class="p">;</span>
+<span class="k">limit_req_status</span><span class="w"> </span><span class="mi">429</span><span class="p">;</span>
+</code></pre>
+<p>Can you see the flaw? The key is a request <em>header</em>, so a client can dodge the limit by sending a different value each time. And a request with no such header is not limited at all, since nginx skips empty keys. Use <code>$binary_remote_addr</code>, with the <code>realip</code> module trusting only your own proxies. Finally, check that the config is actually loaded where you think it is. <strong>A config file in a repo is not a control in production.</strong></p>
+<h3 id="graceful-degradation">Graceful degradation</h3>
+<p>Decide <em>before</em> the incident which features are essential. Payment must be right or refuse. A recommendation widget can vanish. For each dependency, choose one: serve a cached copy, serve a default, hide the feature, queue it for later, or fail clearly. Then <em>measure</em> that path. A fallback nobody counts becomes the normal state and nobody knows.</p>
+<h2 id="7-what-a-typical-setup-looks-like">7. What a typical setup looks like</h2>
+<p>Read the HTTP clients in almost any codebase and you find several generations side by side. This is a useful audit table to fill in for your own:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Client</th>
+<th>Default connect</th>
+<th>Default read</th>
+<th>Total</th>
+<th>Watch for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Java <code>HttpURLConnection</code></td>
+<td>None</td>
+<td>None</td>
+<td>None</td>
+<td>Wrappers named &quot;WithTimeout&quot; that set only the read half</td>
+</tr>
+<tr>
+<td>Java <code>HttpClient</code> (11+)</td>
+<td>None</td>
+<td>–</td>
+<td>Per-request <code>timeout()</code>, none by default</td>
+<td>Build once and share</td>
+</tr>
+<tr>
+<td>Spring <code>RestTemplate</code></td>
+<td>None (with the basic factory)</td>
+<td>None</td>
+<td>None</td>
+<td><code>new RestTemplate()</code> scattered around</td>
+</tr>
+<tr>
+<td>Python <code>requests</code></td>
+<td>None</td>
+<td>None</td>
+<td>None</td>
+<td>Must pass <code>timeout=(connect, read)</code> on every call</td>
+</tr>
+<tr>
+<td>Node <code>fetch</code></td>
+<td>Library default</td>
+<td>Library default</td>
+<td>Use <code>AbortSignal.timeout()</code></td>
+<td>Forgetting the signal</td>
+</tr>
+<tr>
+<td>Go <code>http.Client</code></td>
+<td>Dialer default 30 s</td>
+<td>–</td>
+<td><code>Timeout</code>, zero means none</td>
+<td>The default client has no total</td>
+</tr>
+</tbody>
+</table></div>
+<p>Two things to notice. First, &quot;no timeout&quot; is the commonest default in computing. Second, if one argument sets both connect and read, a &quot;60 s&quot; call can take about 120 s.</p>
+<p>A sensible per-dependency policy fits on one line, and belongs in code review:</p>
+<pre><code class="language-yaml"><span class="nt">payments</span><span class="p">:</span><span class="w">        </span><span class="p p-Indicator">{</span><span class="nt"> connect</span><span class="p">:</span><span class="w"> </span><span class="nv">300ms</span><span class="p p-Indicator">,</span><span class="nt"> read</span><span class="p">:</span><span class="w"> </span><span class="nv">5s</span><span class="p p-Indicator">,</span><span class="nt">    attempts</span><span class="p">:</span><span class="w"> </span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="nt"> deadline</span><span class="p">:</span><span class="w"> </span><span class="nv">6s</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="nt">recommendations</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> connect</span><span class="p">:</span><span class="w"> </span><span class="nv">100ms</span><span class="p p-Indicator">,</span><span class="nt"> read</span><span class="p">:</span><span class="w"> </span><span class="nv">250ms</span><span class="p p-Indicator">,</span><span class="nt"> attempts</span><span class="p">:</span><span class="w"> </span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="nt"> fallback</span><span class="p">:</span><span class="w"> </span><span class="nv">empty</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="nt">stock</span><span class="p">:</span><span class="w">           </span><span class="p p-Indicator">{</span><span class="nt"> connect</span><span class="p">:</span><span class="w"> </span><span class="nv">200ms</span><span class="p p-Indicator">,</span><span class="nt"> read</span><span class="p">:</span><span class="w"> </span><span class="nv">800ms</span><span class="p p-Indicator">,</span><span class="nt"> attempts</span><span class="p">:</span><span class="w"> </span><span class="nv">2</span><span class="p p-Indicator">,</span><span class="nt"> backoff</span><span class="p">:</span><span class="w"> </span><span class="nv">100ms+jitter</span><span class="w"> </span><span class="p p-Indicator">}</span>
+</code></pre>
+<h2 id="8-where-it-bites">8. Where it bites</h2>
+<p>Three worked examples from an invented shop. In each, someone had thought about resilience. The gap is one level deeper.</p>
+<h3 id="worked-example-a-the-safety-setting-that-causes-the-outage">Worked example A: the safety setting that causes the outage</h3>
+<p><strong>Symptom:</strong> <code>shop-api</code> slows over several days until it runs out of memory. The pod stays Running.</p>
+<p><strong>Cause:</strong> before every call, the code sets a timeout, as it should:</p>
+<pre><code class="language-java"><span class="n">http</span><span class="p">.</span><span class="na">setTimeouts</span><span class="p">(</span><span class="mi">5000</span><span class="p">,</span><span class="w"> </span><span class="mi">5000</span><span class="p">);</span><span class="w">        </span><span class="c1">// on every request</span>
+<span class="n">http</span><span class="p">.</span><span class="na">post</span><span class="p">(</span><span class="n">url</span><span class="p">,</span><span class="w"> </span><span class="n">body</span><span class="p">);</span>
+</code></pre>
+<p>It reads like a setter. Inside the library, though, it builds a new connection pool and starts a new housekeeping thread, and nothing closes the old ones. Each request leaves a thread and a pool behind for ever. A thread dump showing thousands of threads with the same name is the giveaway.</p>
+<p><strong>A second bug hides behind it.</strong> The setting is <em>global to the process</em>. A path that wants 60 s for a slow partner sets it for everyone, including a path that wanted 3 s and runs a moment later.</p>
+<blockquote class="rule">
+<p><strong>Rule: build the client once, set the timeout per request.</strong> An HTTP client owns threads and sockets, so treat it like a database pool: create one per dependency at startup and share it. Any <code>static</code> &quot;set…&quot; method in a library deserves suspicion.</p>
+</blockquote>
+<h3 id="worked-example-b-the-retry-nobody-wrote">Worked example B: the retry nobody wrote</h3>
+<p><strong>Symptom:</strong> many subscribers are charged twice for the same month.</p>
+<ul>
+<li><strong>02:00.</strong> A Kubernetes CronJob starts a pod that runs <code>curl</code> against <code>payments</code>. The service loops over every subscriber, for an hour, inside that single HTTP request.</li>
+<li><strong>02:10.</strong> The curl pod dies. The server does not stop. Closing the connection does not cancel work already running.</li>
+<li><strong>02:11.</strong> The Job sets no <code>backoffLimit</code>, so Kubernetes applies its default of 6 retries. A new pod calls the same URL. Now <em>two</em> loops run inside the same service.</li>
+<li><strong>The check that should have saved it.</strong> Before it starts, the code looks for a &quot;this month is finished&quot; record. The first run will write that record only at its very end, so the second run finds nothing and starts charging from the top of the list.</li>
+</ul>
+<p>No one wrote a retry. The <em>scheduler</em> did. Every scheduler, queue and load balancer may be a retrier, so &quot;we don't retry that&quot; is rarely true.</p>
+<p><strong>The fix has two layers.</strong> First, do not create the duplicate:</p>
+<pre><code class="language-yaml"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">batch/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CronJob</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">monthly-charges</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">schedule</span><span class="p">:</span><span class="w"> </span><span class="s">"0</span><span class="nv"> </span><span class="s">2</span><span class="nv"> </span><span class="s">1</span><span class="nv"> </span><span class="s">*</span><span class="nv"> </span><span class="s">*"</span>
+<span class="w">  </span><span class="nt">concurrencyPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Forbid</span><span class="w">       </span><span class="c1"># never two Jobs of this CronJob at once</span>
+<span class="w">  </span><span class="nt">jobTemplate</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">backoffLimit</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span><span class="w">             </span><span class="c1"># never retry a failed pod</span>
+<span class="w">      </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">restartPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Never</span>
+<span class="w">          </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">run</span>
+<span class="w">              </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">registry.example.com/curl:1.0</span>
+<span class="w">              </span><span class="nt">args</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"-fsS"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"-X"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"POST"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"http://payments.example.com/run"</span><span class="p p-Indicator">]</span>
+</code></pre>
+<p>Note that <code>Forbid</code> alone would not have helped: the retry happened <em>within</em> one Job. Second, survive a duplicate if it comes anyway: send a key of <code>subscriber + month</code> and let a unique constraint reject the repeat. A lock around the run is a useful extra. Make it <strong>fail closed</strong>: if the lock store is unreachable, skip the run. A late charge is an email; a double charge is a refund and an apology.</p>
+<blockquote class="trap">
+<p><strong>Trap: a lock is not idempotency.</strong> A lock with an expiry prevents two runs <em>at the same time</em>. It does not prevent the same charge <em>twice</em>: after it expires, after a manual re-run, or after a charge succeeded but its reply was lost. Only the receiver, rejecting a repeated key, closes those.</p>
+</blockquote>
+<h3 id="worked-example-c-the-dependency-that-says-success-and-sends-nothing">Worked example C: the dependency that says &quot;success&quot; and sends nothing</h3>
+<p><strong>Symptom:</strong> most address lookups return 500. The shop's own code has not changed.</p>
+<p><strong>Cause:</strong> the address vendor has begun to answer like this for every lookup, valid ones included:</p>
+<pre><code class="language-json"><span class="p">{</span><span class="w"> </span><span class="nt">"success"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="nt">"data"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"FOUND"</span><span class="p">,</span><span class="w"> </span><span class="nt">"city"</span><span class="p">:</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">}</span>
+</code></pre>
+<pre><code class="language-python"><span class="k">if</span> <span class="s2">"city"</span> <span class="ow">in</span> <span class="n">data</span><span class="p">:</span>                  <span class="c1"># True: the key IS there</span>
+    <span class="n">label</span> <span class="o">=</span> <span class="n">data</span><span class="p">[</span><span class="s2">"city"</span><span class="p">]</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>    <span class="c1"># AttributeError: None has no upper()</span>
+</code></pre>
+<p>&quot;Is the key present?&quot; is the wrong question. Every technical signal is green: HTTP 200, <code>success: true</code>, valid JSON, fast. A timeout, a retry and a breaker watching status codes would all see a healthy service. <strong>A contract can break while the transport is perfect.</strong></p>
+<pre><code class="language-python"><span class="n">city</span> <span class="o">=</span> <span class="p">(</span><span class="n">data</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"city"</span><span class="p">)</span>
+<span class="n">label</span> <span class="o">=</span> <span class="n">city</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span> <span class="k">if</span> <span class="n">city</span> <span class="k">else</span> <span class="kc">None</span>   <span class="c1"># the caller handles "unknown", and counts it</span>
+</code></pre>
+<p>This does not bring the cities back; only the vendor can. It turns &quot;500, unknown error&quot; into &quot;we could not look up the address&quot;. <strong>Defensive parsing does not make a dependency work. It makes its failure understandable.</strong></p>
+<p>One sharp edge: suppose the result is cached for 24 hours <em>whether or not it succeeded</em>. Caching failures is called <strong>negative caching</strong>; it protects the vendor, but when the vendor recovers, anyone who failed stays failed for a day. Keep failures for a minute or two, and only successes for a day.</p>
+<blockquote class="pattern">
+<p><strong>Pattern: all three are about what &quot;done&quot; means.</strong> A: &quot;set&quot; meant &quot;build&quot;. B: &quot;the caller disconnected&quot; did not mean &quot;the work stopped&quot;. C: &quot;success&quot; did not mean &quot;there is data&quot;. Write down your assumption about the other side, then ask what happens on the day it is false.</p>
+</blockquote>
+<h2 id="9-practice">9. Practice</h2>
+<p><strong>Q1.</strong> You call a partner with connect 2 s, read 5 s, 3 attempts, and 1 s fixed backoff. Your own caller gives up after 10 s. What is wrong, and what would you set?</p>
+<details><summary>Reasoning</summary>
+<p>Worst case: 3 × (2 + 5) + 2 × 1 = 23 s, so you may work 13 s for nobody. Start from the 10 s and go backwards: keep about 1 s spare, which leaves 9. For example: connect 0.5 s, read 3 s, 2 attempts, about 0.5 s of jittered backoff: 2 × 3.5 + 0.5 = 7.5 s. If the call is a write, first ask whether the partner accepts an idempotency key. If not, one attempt only.</p>
+</details>
+<p><strong>Q2.</strong> A payment request times out on read. Your options: (a) retry, (b) tell the user it failed, (c) something else?</p>
+<details><summary>Reasoning</summary>
+<p>(c). You do not know whether it happened, so (a) may charge twice and (b) may be a lie, after which the user pays again by hand. Mark it <em>pending</em>, then find out: query the status by your transaction ID, or retry with the <em>same</em> idempotency key if the receiver enforces it. A periodic reconciliation job settles anything still pending.</p>
+</details>
+<p><strong>Q3.</strong> Your recommendations dependency slows from 50 ms to 8 s. You have 200 request threads, no bulkhead, and it is called on half of all pages. What breaks, and which single change helps most?</p>
+<details><summary>Reasoning</summary>
+<p>Everything. The slow half takes all 200 threads within seconds on a busy site, and the other half, which never needed recommendations, cannot get one. Best single change: a short timeout, around 200–300 ms, with an empty fallback. Next, a bulkhead of perhaps 20 concurrent calls, so that the dependency cannot take more than a tenth of your threads. Then a breaker, so you stop paying 300 ms to learn what you already know.</p>
+</details>
+<p><strong>Q4.</strong> After example B, a colleague says: &quot;We set <code>backoffLimit: 0</code>, so the job can't run twice. We can remove the key and the locks.&quot; Do you agree?</p>
+<details><summary>Reasoning</summary>
+<p>No. That closes <em>one</em> way to duplicate. Others remain: a person re-running the job, an operator calling the URL, a retry added to the gateway later, a second cluster running the same schedule during a migration. Kubernetes itself documents that a CronJob may occasionally start two Jobs for one schedule. There is also a new cost: with no retry, a failed run means nobody is charged, so you now need an alert for &quot;did not complete&quot;. Prevent duplicates at the source <em>and</em> make them harmless at the destination.</p>
+</details>
+<h2 id="10-cheat-sheet">10. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Pattern</th>
+<th>Protects against</th>
+<th>Start with</th>
+<th>Common mistake</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Connect timeout</td>
+<td>Dead hosts</td>
+<td>≤ 1 s inside, 2–3 s outside</td>
+<td>Left unset (infinite in plain Java)</td>
+</tr>
+<tr>
+<td>Read timeout</td>
+<td>Slow replies</td>
+<td>p99 plus some room</td>
+<td>Treating it as a total</td>
+</tr>
+<tr>
+<td>Deadline</td>
+<td>Everything adding up</td>
+<td>Less than your caller's</td>
+<td>Not counting retries and sleeps</td>
+</tr>
+<tr>
+<td>Retry</td>
+<td>Brief failures</td>
+<td>2 attempts, exponential, jitter, one layer</td>
+<td>Retrying unsafe writes; retrying at every layer</td>
+</tr>
+<tr>
+<td>Idempotency key</td>
+<td>Duplicates</td>
+<td>One per intent, unique constraint at the receiver</td>
+<td>Check-then-insert; a key that never changes</td>
+</tr>
+<tr>
+<td>Lock with expiry</td>
+<td>Two at the same time</td>
+<td>Longer than the job, unique owner token</td>
+<td>Believing it prevents twice in a row</td>
+</tr>
+<tr>
+<td>Connection pool</td>
+<td>Overloading the database</td>
+<td>10–20 per instance, checkout timeout set</td>
+<td>Forgetting to multiply by pods</td>
+</tr>
+<tr>
+<td>Bulkhead</td>
+<td>One dependency taking every thread</td>
+<td>A semaphore per dependency, <code>tryAcquire</code></td>
+<td>One shared pool for everything</td>
+</tr>
+<tr>
+<td>Circuit breaker</td>
+<td>Hammering something broken</td>
+<td>50% failures over 20 calls, open 30–60 s</td>
+<td>Counting 404s; no half-open</td>
+</tr>
+<tr>
+<td>Bounded queue</td>
+<td>Endless backlog</td>
+<td>Seconds of work, not hours</td>
+<td><code>newFixedThreadPool</code></td>
+</tr>
+<tr>
+<td>Load shedding</td>
+<td>Collapse at peak</td>
+<td>Fast 503 past a set concurrency</td>
+<td>Shedding health checks too</td>
+</tr>
+<tr>
+<td>Fallback</td>
+<td>Optional features breaking required ones</td>
+<td>Cached or empty result</td>
+<td>Not counting how often it is used</td>
+</tr>
+<tr>
+<td>Defensive parsing</td>
+<td>Broken contracts</td>
+<td>Check type and emptiness, not presence</td>
+<td>&quot;Key exists&quot;, then use the value</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="five-questions-for-any-outbound-call-in-a-code-review">Five questions for any outbound call in a code review</h3>
+<ul>
+<li>What is the longest this can take, with retries and sleeps included?</li>
+<li>What is it holding while it waits: a thread, a transaction, a lock?</li>
+<li>If it happens twice, what breaks? Who removes the duplicate?</li>
+<li>If it says yes but the data is missing, what do we do?</li>
+<li>If it is down for an hour, what does the user see, and which graph shows it?</li>
+</ul>
+</article><div class="pn"><a href="13-observability.html"><small>Previous</small>Observability: logs, metrics and traces</a><a class="nx" href="15-data-platform.html"><small>Next</small>Data platform basics</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-slow-is-worse-than-down">1. The one idea: slow is worse than down</a></li><li><a href="#2-timeouts-connect-read-and-total">2. Timeouts: connect, read and total</a></li><li><a href="#3-retries-backoff-jitter-and-storms">3. Retries, backoff, jitter and storms</a></li><li><a href="#4-idempotency-making-a-retry-safe">4. Idempotency: making a retry safe</a></li><li><a href="#5-pools-bulkheads-and-backpressure">5. Pools, bulkheads and backpressure</a></li><li><a href="#6-breakers-rate-limits-shedding-degrading">6. Breakers, rate limits, shedding, degrading</a></li><li><a href="#7-what-a-typical-setup-looks-like">7. What a typical setup looks like</a></li><li><a href="#8-where-it-bites">8. Where it bites</a></li><li><a href="#9-practice">9. Practice</a></li><li><a href="#10-cheat-sheet">10. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

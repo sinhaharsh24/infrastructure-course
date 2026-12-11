@@ -1,0 +1,417 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Processes, VMs and containers · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html" aria-current=page><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 02 of 16 · about 20 min</p><h1 id="processes-vms-and-containers">Processes, VMs and containers</h1>
+<p>A container is not a small machine. It is an ordinary Linux process that the kernel has been told to isolate and to limit. Once you see it that way, confusing failures become predictable: why a Java service runs out of memory with gigabytes free, why shutdown drops requests, and why a pod can say <code>Running</code> for hours while the work inside it has stopped. <strong>The platform watches the process. You have to watch the work.</strong></p>
+<h2 id="1-the-one-idea-everything-is-a-process">1. The one idea: everything is a process</h2>
+<p>You can write a backend service and have run <code>docker run</code> at least once. You do not need to know how Linux or Docker work inside. This picks up where <a href="01-request-path.html">lesson 01</a> stopped: the request has arrived at &quot;the app&quot;.</p>
+<p>&quot;The app&quot; is always a <strong>process</strong>: a running program with its own memory, managed by a kernel. Virtual machines, containers and Kubernetes pods do not replace the process. They are layers of wrapping that decide three things about it:</p>
+<ul>
+<li><strong>What it can see</strong>: which files, which network interfaces, which other processes.</li>
+<li><strong>What it can use</strong>: how much CPU and memory.</li>
+<li><strong>What happens when it exits</strong>: whether something starts it again.</li>
+</ul>
+<p>That third point is the one people over-trust. A supervisor (systemd on a VM, the kubelet on a Kubernetes node) notices when the process <em>exits</em>. It does not notice when the process is alive and useless, unless you give it a way to ask.</p>
+<figure><img src="../images/lesson-02-1.svg" alt="Nested layers: node, container, Java process, threads. The kubelet checks that the process exists, the probe checks one HTTP path, and nothing checks the Kafka listener threads" /><figcaption>Each watcher sees one thing. Worked example A in section 7 happens exactly in the gap nobody is watching.</figcaption></figure>
+<h2 id="2-inside-a-process-threads-descriptors-signals">2. Inside a process: threads, descriptors, signals</h2>
+<p>A process owns a private memory space, a table of open files, and at least one thread. It has a number, the <strong>PID</strong>. Linux exposes all of it as files under <code>/proc/&lt;pid&gt;</code>, which is why you can investigate almost anything with <code>ls</code> and <code>cat</code>, even in an image with no debugging tools.</p>
+<h3 id="threads">Threads</h3>
+<p>A <strong>thread</strong> is one line of execution. Threads in a process share memory, so they cooperate cheaply and can corrupt each other easily. A classic Java thread is a kernel thread: the kernel schedules it, and it needs its own <strong>stack</strong> (1 MB reserved by default on 64-bit Linux). Java's newer virtual threads are lighter, but two consequences still matter for most services:</p>
+<ul>
+<li><strong>Threads are a finite resource.</strong> A blocked thread does no work but still holds its stack, its database connection and everything on its call path.</li>
+<li><strong>One thread dying does not kill the process.</strong> In Java, an uncaught error ends that thread only. The JVM exits only when the last non-daemon thread finishes, or something calls <code>exit</code>. From outside, nothing has changed.</li>
+</ul>
+<h3 id="file-descriptors">File descriptors</h3>
+<p>Every open file, socket and pipe is a numbered <strong>file descriptor</strong>. There is a per-process cap (<code>ulimit -n</code>). A service that leaks connections eventually fails with &quot;Too many open files&quot;, and since a socket needs a descriptor, it stops accepting new requests too. Count them with <code>ls /proc/1/fd | wc -l</code>.</p>
+<h3 id="signals-and-stopping-cleanly">Signals, and stopping cleanly</h3>
+<p>A <strong>signal</strong> is the kernel tapping a process on the shoulder. Three matter most:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Signal</th>
+<th>Number</th>
+<th>Can the process react?</th>
+<th>Exit code seen</th>
+<th>Who sends it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SIGTERM</code></td>
+<td>15</td>
+<td>Yes. &quot;Please stop.&quot; A JVM runs its shutdown hooks; Spring closes its beans.</td>
+<td>143 (128 + 15)</td>
+<td><code>docker stop</code>, the kubelet on pod deletion, systemd</td>
+</tr>
+<tr>
+<td><code>SIGKILL</code></td>
+<td>9</td>
+<td>No. The kernel removes it. No hooks, no flush, no commit.</td>
+<td>137 (128 + 9)</td>
+<td>The OOM killer; the kubelet when the grace period runs out; <code>kill -9</code></td>
+</tr>
+<tr>
+<td><code>SIGQUIT</code></td>
+<td>3</td>
+<td>Yes. A JVM prints every thread's stack and keeps running.</td>
+<td>none</td>
+<td>You, with <code>kill -3</code></td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Graceful shutdown</strong> is what your process does between SIGTERM and SIGKILL: stop taking new work, finish what is in flight, release locks, commit offsets, exit. In Kubernetes the order is:</p>
+<pre><code class="language-text">pod deleted
+  ├─ removed from the Service's endpoints     (in parallel, and not instant)
+  └─ preStop hook (if any) → SIGTERM → app drains → SIGKILL
+     └──── all inside terminationGracePeriodSeconds (default 30) ────┘
+</code></pre>
+<p>Because endpoint removal runs in parallel, a pod can receive new requests <em>after</em> shutdown has begun. That is why people add a short <code>preStop</code> sleep: the app keeps serving while the load balancer catches up. The sleep is paid for out of the grace period.</p>
+<pre><code class="language-yaml"><span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">terminationGracePeriodSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">60</span><span class="w">   </span><span class="c1"># must cover preStop + drain + margin</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">shop-api</span>
+<span class="w">      </span><span class="nt">lifecycle</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">preStop</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">exec</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> command</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"sleep"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"10"</span><span class="p p-Indicator">]</span><span class="w"> </span><span class="p p-Indicator">}</span>
+</code></pre>
+<blockquote class="trap">
+<p><strong>Trap: a preStop longer than the grace period</strong></p>
+<p>A manifest with <code>preStop: sleep 45</code> and no <code>terminationGracePeriodSeconds</code> gets the default of 30. The sleep outlives the budget. Kubernetes grants a one-off extension of about two seconds, then kills, so the app gets almost no time to drain. The opposite gap, no preStop at all, drops the requests that arrive during endpoint removal.</p>
+</blockquote>
+<blockquote class="rule">
+<p><strong>Rule: PID 1 must receive the signal</strong></p>
+<p>Signals go to the container's PID 1. If that is a shell (<code>CMD java -jar app.jar</code>, or a script without <code>exec</code>), the shell gets SIGTERM and your app may never hear about it. Linux also treats PID 1 specially: a signal it has no handler for is ignored rather than fatal. Use the exec form, <code>CMD [&quot;java&quot;,&quot;-jar&quot;,&quot;app.jar&quot;]</code>, or end your script with <code>exec java …</code>.</p>
+</blockquote>
+<h2 id="3-memory-what-it-has-what-it-uses-who-kills-it">3. Memory: what it has, what it uses, who kills it</h2>
+<p>A process never touches physical RAM directly. The kernel gives it <strong>virtual memory</strong>, a private range of addresses, and connects a page (usually 4 KB) to real RAM only when the process first touches it. So there are two very different numbers:</p>
+<ul>
+<li><strong>Virtual size (VSZ)</strong>: everything reserved. Often huge and mostly meaningless. A thousand idle threads reserve about 1 GB of stacks and use a small fraction of it.</li>
+<li><strong>Resident set size (RSS)</strong>: pages actually sitting in RAM. This is what you pay for.</li>
+</ul>
+<p>The kernel also uses spare RAM to cache file contents (the <strong>page cache</strong>) and gives that back under pressure. <code>kubectl top</code> reports the <strong>working set</strong>, roughly RSS plus the recently used part of that cache. That is the number to compare with the limit.</p>
+<p>Reserving costs nothing, so Linux happily promises more than it has. When the promises come due and there is no RAM left, the <strong>OOM killer</strong> picks a process and sends SIGKILL. In a container, the same thing happens when the container reaches <em>its own</em> limit, even if the node has plenty free.</p>
+<blockquote class="rule">
+<p><strong>Rule: two different things are called &quot;OOM&quot;</strong></p>
+<p><strong><code>java.lang.OutOfMemoryError</code></strong>: the JVM reached its <em>own</em> limit (usually <code>-Xmx</code>). It throws an error in whichever thread asked for memory next. The process stays alive. Kubernetes sees nothing.</p>
+<p><strong><code>OOMKilled</code></strong>: the kernel reached the <em>container's</em> limit. The process vanishes with exit code 137 and Kubernetes restarts it.</p>
+<p>The second looks worse and is often better, because it is visible and it recovers.</p>
+</blockquote>
+<h2 id="4-vms-and-containers-two-kinds-of-wall">4. VMs and containers: two kinds of wall</h2>
+<p>A <strong>virtual machine</strong> is a pretend computer. A hypervisor gives it virtual hardware, and it boots its <em>own</em> kernel. A <strong>container</strong> boots nothing. It is a process on the host's kernel, with the kernel configured to isolate it.</p>
+<figure><img src="../images/lesson-02-2.svg" alt="Left: VMs each with their own kernel on a hypervisor. Right: containers sharing one kernel" /><figcaption>A VM separates at the hardware line; a container separates inside the kernel. In a cloud you usually get both: containers inside VMs.</figcaption></figure>
+<p>&quot;Container&quot; is not a single kernel feature. It is three ideas used together.</p>
+<h3 id="namespaces-what-the-process-can-see">Namespaces: what the process can see</h3>
+<p>A namespace gives a process its own version of something global. The <strong>PID</strong> namespace makes your app PID 1. The <strong>network</strong> namespace gives it its own IP and ports, so ten pods can all listen on 8080. The <strong>mount</strong> namespace gives it its own file tree. Log in to the host and you will see the same process in the normal process list, under a different PID. It was never anywhere else.</p>
+<h3 id="cgroups-what-the-process-can-use">Cgroups: what the process can use</h3>
+<p>A <strong>control group</strong> is a budget. The two main budgets behave very differently when you hit them:</p>
+<ul>
+<li><strong>CPU is throttled.</strong> Use up your quota, and the kernel pauses you until the next period (100 ms by default). You get slow, not dead.</li>
+<li><strong>Memory is fatal.</strong> You cannot pause RAM. Go over, and you are OOMKilled.</li>
+</ul>
+<p>In Kubernetes, <code>limits</code> become the hard cgroup budget. <code>requests</code> are mainly for scheduling: they decide which node has room. A pod whose request is far below its real use gets placed on a node that cannot really hold it.</p>
+<h3 id="image-layers-where-the-files-come-from">Image layers: where the files come from</h3>
+<p>An <strong>image</strong> is a stack of read-only file layers, roughly one per filesystem-changing Dockerfile line. A running container adds one thin writable layer on top, <em>which is thrown away with the container</em>. So: put slow-changing lines first and your code last, so layers cache well; never keep state in the container; and never copy a secret in, because deleting it in a later line only hides it. The lower layer still ships to everyone who can pull the image.</p>
+<blockquote class="trap">
+<p><strong>Trap: a RUN line is a process that ends</strong></p>
+<p>Consider this line, meant to switch on a monitoring agent:</p>
+<pre><code class="language-dockerfile"><span class="k">RUN</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="o">[</span><span class="w"> </span><span class="s2">"</span><span class="nv">$MONITORING</span><span class="s2">"</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"true"</span><span class="w"> </span><span class="o">]</span><span class="p">;</span><span class="w"> </span><span class="k">then</span><span class="w"> </span><span class="nb">export</span><span class="w"> </span><span class="nv">JAVA_OPTS</span><span class="o">=</span><span class="s2">"-javaagent:/agent.jar"</span><span class="p">;</span><span class="w"> </span><span class="k">fi</span>
+</code></pre>
+<p>It does nothing. Each <code>RUN</code> is its own short-lived shell. A layer saves <em>files</em>, not shell variables, so the variable dies with that shell and Java starts without the agent. No error appears. Use <code>ENV</code>, or set the variable in the deployment manifest.</p>
+</blockquote>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>VM</th>
+<th>Container</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Kernel</td>
+<td>Its own; can be years older than its neighbour's</td>
+<td>The host's. No choice.</td>
+</tr>
+<tr>
+<td>Start time</td>
+<td>Tens of seconds to minutes</td>
+<td>Milliseconds for the container; your <em>app</em> may need far longer</td>
+</tr>
+<tr>
+<td>Isolation</td>
+<td>Strong: an attacker must break the hypervisor</td>
+<td>Weaker: one kernel bug can cross the wall</td>
+</tr>
+<tr>
+<td>Change model</td>
+<td>Often patched in place, drifts over time</td>
+<td>Replaced, not patched</td>
+</tr>
+<tr>
+<td>Best for</td>
+<td>Databases, legacy software, strong separation</td>
+<td>Stateless services you redeploy often</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="5-the-jvm-inside-a-container">5. The JVM inside a container</h2>
+<p>The most common sizing mistake with Java is to think heap = memory. The <strong>heap</strong> is where your objects live, and it is only one of the things a JVM needs RAM for:</p>
+<pre><code class="language-text">RSS ≈ heap + metaspace + thread stacks + JIT code cache
+      + direct buffers + GC bookkeeping + native libraries
+</code></pre>
+<p><code>-Xmx</code> caps the heap and nothing else. The container limit caps the <em>sum</em>. Two numbers, often set in two files by two people.</p>
+<figure><img src="../images/lesson-02-3.svg" alt="Three bars comparing heap cap to container limit: one far below the limit, one at about two thirds, one above the limit" /><figcaption>Three invented services. Each bar is scaled to its own container limit.</figcaption></figure>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Service (invented)</th>
+<th><code>-Xmx</code></th>
+<th>Container limit</th>
+<th>What gives way first</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>stock-worker</td>
+<td>1 GiB</td>
+<td>4 GiB</td>
+<td>The heap: OutOfMemoryError, pod stays Running</td>
+</tr>
+<tr>
+<td>orders</td>
+<td>4 GiB</td>
+<td>6 GiB</td>
+<td>The heap, with sensible room around it</td>
+</tr>
+<tr>
+<td>search-indexer</td>
+<td>8 GiB</td>
+<td>7.5 GiB</td>
+<td>The container: OOMKilled</td>
+</tr>
+</tbody>
+</table></div>
+<p>Look at the first row. If that pod uses 2 GiB, at least half of it is <em>not</em> heap. Giving the pod a bigger limit would not add one byte of heap. The spare memory is invisible to the Java code that is starving.</p>
+<p>Look at the last row. The JVM believes it may grow its heap past the point where the kernel will kill it, even before counting any non-heap memory. It may run well for weeks and die on the first busy day.</p>
+<blockquote class="rule">
+<p><strong>Rule: set one number, derive the other</strong></p>
+<p>Start with the heap at 50–75% of the container limit, then measure. Modern JVMs (10+, and 8u191+) read the cgroup limit, so <code>-XX:MaxRAMPercentage=70</code> makes the heap follow the limit automatically. With neither that flag nor <code>-Xmx</code>, the usual default is 25%, which wastes most of what you pay for. An explicit <code>-Xmx</code> always wins, so delete it before expecting the percentage to work.</p>
+</blockquote>
+<h3 id="garbage-collection-only-what-you-need">Garbage collection, only what you need</h3>
+<p>The <strong>garbage collector</strong> (GC) frees objects nothing refers to. Most objects die young, so a cheap <em>young</em> collection runs often. When long-lived objects fill the heap, a <em>full</em> collection walks all of it and pauses the application. If the heap is too small, or something is leaking, full collections run back to back, each freeing almost nothing. This is <strong>GC thrash</strong>: high CPU and almost no progress. A setting such as <code>-XX:MaxGCPauseMillis=200</code> is a goal for the collector, not a promise.</p>
+<h3 id="thread-stacks-and-what-threads-keep-alive">Thread stacks and what threads keep alive</h3>
+<p>Reserved stack is not resident, so thousands of idle threads do not cost gigabytes of RAM. They do cost kernel structures, some touched stack and, more importantly, <em>whatever heap objects each thread keeps alive</em>. A thread is a garbage-collection root: anything it can reach can never be freed. Remember that for section 7.</p>
+<h3 id="the-flags-that-turn-a-silent-failure-into-a-loud-one">The flags that turn a silent failure into a loud one</h3>
+<pre><code class="language-text">-XX:+ExitOnOutOfMemoryError        the first OutOfMemoryError ends the process; Kubernetes restarts it
+-XX:+HeapDumpOnOutOfMemoryError    keep the evidence
+-XX:HeapDumpPath=/dumps            must be a mounted volume that survives the container
+</code></pre>
+<p>After an OutOfMemoryError, a JVM is in an unknown state: some thread stopped halfway through something. For a stateless service, exiting is nearly always the safer choice. (Heap dumps can contain customer data. Treat that volume as sensitive.)</p>
+<h2 id="6-what-a-typical-setup-looks-like">6. What a typical setup looks like</h2>
+<p>There are two common ways to ship a Java web service.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>WAR in a server</th>
+<th>Executable (&quot;fat&quot;) JAR</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Who owns <code>main()</code></td>
+<td>The server, such as Tomcat</td>
+<td>Your application</td>
+</tr>
+<tr>
+<td>How you ship</td>
+<td>Drop <code>app.war</code> into the server's folder</td>
+<td><code>java -jar app.jar</code>; the server is a library inside</td>
+</tr>
+<tr>
+<td>Server settings live in</td>
+<td>The server's own config files</td>
+<td>Your application's config</td>
+</tr>
+<tr>
+<td>Typical of</td>
+<td>Older services</td>
+<td>Spring Boot and similar</td>
+</tr>
+</tbody>
+</table></div>
+<p>A Go or Rust service is simpler still: one binary in an almost empty image, no separate runtime to size.</p>
+<p>A reasonable Dockerfile for the JAR style:</p>
+<pre><code class="language-dockerfile"><span class="k">FROM</span><span class="w"> </span><span class="s">eclipse-temurin:21-jre</span>
+<span class="k">WORKDIR</span><span class="w"> </span><span class="s">/app</span>
+<span class="k">COPY</span><span class="w"> </span>app.jar<span class="w"> </span>.
+<span class="k">USER</span><span class="w"> </span><span class="s">10001</span>
+<span class="k">ENV</span><span class="w"> </span><span class="nv">JAVA_TOOL_OPTIONS</span><span class="o">=</span><span class="s2">"-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"</span>
+<span class="k">CMD</span><span class="w"> </span><span class="p">[</span><span class="s2">"java"</span><span class="p">,</span><span class="w"> </span><span class="s2">"-jar"</span><span class="p">,</span><span class="w"> </span><span class="s2">"app.jar"</span><span class="p">]</span>
+</code></pre>
+<p>Note the trade-off in the base image: a JRE is smaller, but it lacks <code>jstack</code> and <code>jcmd</code>. Decide <em>before</em> the incident whether you want a JDK image, a debug container, or <code>kill -3</code>.</p>
+<p>Two patterns deserve care:</p>
+<ul>
+<li><strong>One image, many jobs.</strong> Teams often run an API, a scheduler and several consumers from the same image, with an environment variable choosing the role. That is convenient, but every role inherits whatever is baked in, including heap size. Settings that differ by role should come from outside the image.</li>
+<li><strong>A diagnostic nobody has tested.</strong> A GC log pointed at a directory that does not exist produces a warning at start-up and no log. You find out on the day you need it. Trigger every diagnostic once, on purpose.</li>
+</ul>
+<h3 id="the-same-app-on-a-vm">The same app on a VM</h3>
+<p>It is common to find one &quot;old&quot; VM running the same code as the pods, along with some cron jobs. Same code, very different environment:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>Pod</th>
+<th>VM</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Name lookup</td>
+<td>Cluster DNS</td>
+<td>Its own <code>/etc/hosts</code> plus the network's DNS</td>
+</tr>
+<tr>
+<td>Files</td>
+<td>Rebuilt from the image on every start</td>
+<td>Whatever was left there</td>
+</tr>
+<tr>
+<td>Deploy</td>
+<td>New image tag, pod replaced</td>
+<td>In place</td>
+</tr>
+<tr>
+<td>Identity</td>
+<td>Random pod name</td>
+<td>Fixed hostname, which some code may depend on</td>
+</tr>
+<tr>
+<td>Neighbours</td>
+<td>Usually nothing else in the container</td>
+<td>Crons and ad hoc jobs share its CPU and memory</td>
+</tr>
+</tbody>
+</table></div>
+<p>A third form is a container on a VM, with <code>docker run --restart always --memory-reservation=4g</code>. A <em>reservation</em> is a soft target, not a limit; only <code>--memory</code> is a hard cap. And <code>--restart always</code> is the same &quot;watch the process&quot; promise as a pod: it reacts only to exit.</p>
+<h2 id="7-where-it-bites-running-but-not-working">7. Where it bites: Running, but not working</h2>
+<p>Three sides of one question: what does the platform think &quot;healthy&quot; means?</p>
+<h3 id="worked-example-a-a-thread-leak-that-silences-the-listeners">Worked example A: a thread leak that silences the listeners</h3>
+<p><strong>Symptom:</strong> an invented shop's <code>stock-worker</code> reads stock changes from Kafka. An alert fires for consumer lag. The consumer group has <em>no active members</em>. Yet the pod is <code>Running</code>, with no restarts.</p>
+<p><strong>Walking it down, layer by layer:</strong></p>
+<ul>
+<li><strong>Pod:</strong> Running. This proves PID 1 exists, and nothing more.</li>
+<li><strong>Process:</strong> alive, but throwing <code>OutOfMemoryError</code>. It hit its 1 GiB heap cap, not the 4 GiB container limit, so the kernel had no reason to step in.</li>
+<li><strong>Threads:</strong> here it is. A thread dump shows thousands of identical &quot;idle connection cleaner&quot; threads, and only a handful of the Kafka listener threads left.</li>
+</ul>
+<pre><code class="language-console"><span class="gp">$ </span>kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>stock-worker-abc<span class="w"> </span>--<span class="w"> </span>sh<span class="w"> </span>-c<span class="w"> </span><span class="s1">'jstack 1 | grep -c idle-connection-cleaner'</span>
+<span class="go">3000</span>
+<span class="gp">$ </span>kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>stock-worker-abc<span class="w"> </span>--<span class="w"> </span>sh<span class="w"> </span>-c<span class="w"> </span><span class="s1">'jstack 1 | grep -c stock-listener'</span>
+<span class="go">2        # it started with 20</span>
+</code></pre>
+<p><strong>The mechanism.</strong> The code calls a helper, <code>setTimeout()</code>, on its HTTP client before every request. It looks like a setter. In fact it builds a whole new client, with a new background thread, and never stops the old one. Each leaked thread keeps its connection pool reachable, the heap fills, and the next thread to ask for memory gets the error. When that is a Kafka listener, it dies, and its process lives on. <a href="14-resilience-patterns.html">Lesson 14</a> returns to this kind of resource leak.</p>
+<p><strong>Why nothing noticed.</strong> Three safety nets, three holes:</p>
+<ul>
+<li><strong>Restart on exit:</strong> it never exited, because <code>ExitOnOutOfMemoryError</code> was not set.</li>
+<li><strong>Liveness probe:</strong> none was configured, &quot;because it is not a web service&quot;.</li>
+<li><strong>Would a simple probe have helped?</strong> Probably not. A <code>/health</code> that returns a constant <code>200</code> knows nothing about Kafka.</li>
+</ul>
+<blockquote class="trap">
+<p><strong>Trap: fixing a cause is not the same as fixing the symptom</strong></p>
+<p>Suppose the leak is fixed and the thread count goes flat, but listeners still disappear, more slowly. The heap was also simply too small for the workload; the leak had hidden that. Always check the original symptom after a fix, not just the number you fixed.</p>
+</blockquote>
+<p><strong>When the JVM is too stuck for tools.</strong> <code>jstack</code> asks the JVM to help, and a JVM stuck in GC may never answer. The kernel always will:</p>
+<pre><code class="language-bash">ls<span class="w"> </span>/proc/1/task<span class="w"> </span><span class="p">|</span><span class="w"> </span>wc<span class="w"> </span>-l<span class="w">                              </span><span class="c1"># thread count, no JVM help needed</span>
+cat<span class="w"> </span>/proc/1/task/*/comm<span class="w"> </span><span class="p">|</span><span class="w"> </span>sort<span class="w"> </span><span class="p">|</span><span class="w"> </span>uniq<span class="w"> </span>-c<span class="w"> </span><span class="p">|</span><span class="w"> </span>sort<span class="w"> </span>-rn<span class="w">  </span><span class="c1"># grouped by (shortened) thread name</span>
+</code></pre>
+<h3 id="worked-example-b-the-opposite-mistake-killing-what-is-only-slow">Worked example B: the opposite mistake, killing what is only slow</h3>
+<p>If no probe is dangerous, is a strict probe safe? Imagine a <code>checkout</code> service with six pods and a liveness timeout of 2 seconds. Under load, one pod pauses for a long GC. It is alive, but misses its probe and is killed. Its traffic moves to the other five, which slow down and are killed in turn, until none are left. Killing slow pods turned a slowdown into an outage.</p>
+<p>A small request-thread pool makes this more likely: the health check needs a thread from the same pool as real traffic. If all of them are waiting on a slow dependency, the health check queues behind them.</p>
+<p>The two probes ask different questions:</p>
+<ul>
+<li><strong>Readiness</strong>, &quot;should I send traffic?&quot; It is cheap to fail. The pod is taken out of rotation and can return.</li>
+<li><strong>Liveness</strong>, &quot;is it beyond saving?&quot; Fail it only when a restart would truly help. Never make it depend on a database or another service: a restart does not fix somebody else's outage.</li>
+</ul>
+<h3 id="worked-example-c-same-code-different-machine">Worked example C: same code, different machine</h3>
+<p>Some of the shop's nightly price imports fail, and <em>no pod's logs</em> mention them. The reason: an old VM polls the same job table, and when it wins a job, its stale hosts file sends it to the wrong address. <a href="01-request-path.html">Lesson 01</a> covers the network half. The half for this lesson: <strong>before you debug a process, find out which process it was.</strong> Put the hostname in every log line and on every job record.</p>
+<blockquote class="rule">
+<p><strong>Rule: for every service, write down what &quot;working&quot; means</strong></p>
+<p>&quot;Running&quot; = the process exists. &quot;Ready&quot; = one URL answers. &quot;Working&quot; = the thing users need is happening: messages consumed, orders paid, rows written. Only the third deserves to wake someone. In worked example A it was an alert on the <em>work</em>, consumer lag, that caught it.</p>
+</blockquote>
+<h2 id="8-practice">8. Practice</h2>
+<p><strong>Q1.</strong> A container shows: last state <code>Terminated</code>, exit code <code>137</code>, reason <code>Error</code>. Did it run out of memory?</p>
+<details><summary>Reasoning</summary>
+<p>Not shown by this. 137 = 128 + 9, so it was killed with SIGKILL. If the container's memory limit had caused it, the reason would normally read <code>OOMKilled</code>. <code>Error</code> suggests something else sent the kill. A likely story: liveness failed, SIGTERM was sent, the app did not finish within the grace period, SIGKILL. To prove it you need the pod's events, which are kept only briefly (an hour by default). Check them early.</p>
+</details>
+<p><strong>Q2.</strong> A Java pod with <code>-Xmx1g</code> and a 4 GiB limit throws <code>OutOfMemoryError: Java heap space</code>. A colleague raises the limit to 8 GiB. What happens?</p>
+<details><summary>Reasoning</summary>
+<p>Nothing, except a bigger bill. The error came from the JVM's own cap. Raise <code>-Xmx</code> (or replace it with <code>MaxRAMPercentage</code>) inside the limit you already have. First take a heap dump or a thread count: if it is a leak, a larger heap only moves the failure later.</p>
+</details>
+<p><strong>Q3.</strong> Your service takes 40 s to drain. The manifest has <code>preStop: sleep 15</code> and <code>terminationGracePeriodSeconds: 45</code>. Are in-flight requests safe?</p>
+<details><summary>Reasoning</summary>
+<p>No. The sleep comes out of the same 45 s, so the app gets 30 s after SIGTERM and needs 40. You need at least 15 + 40 + a margin, say 65. Also confirm that the app really drains on SIGTERM and that it, not a shell, is PID 1.</p>
+</details>
+<p><strong>Q4.</strong> You add a liveness probe to the consumer in worked example A. What should it check?</p>
+<details><summary>Reasoning</summary>
+<p>It should check the work from <em>inside</em>: &quot;are all the listener threads I started still running?&quot; Do not check &quot;is Kafka reachable&quot;, or a broker blip would restart every consumer at once. Use a generous failure threshold so a GC pause does not count. Then add <code>ExitOnOutOfMemoryError</code>, which handles the commonest case with no probe at all, and keep the lag alert as the last net.</p>
+</details>
+<h2 id="9-cheat-sheet">9. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>You want to know</th>
+<th>Command</th>
+<th>Read it as</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Why did it restart?</td>
+<td><code>kubectl describe pod P</code> → Last State</td>
+<td><code>OOMKilled</code> = container limit · 137 + <code>Error</code> = killed by something else · 143 = SIGTERM · 1 = usually an app error</td>
+</tr>
+<tr>
+<td>What happened before the restart?</td>
+<td><code>kubectl logs P --previous</code></td>
+<td>Logs of the dead container</td>
+</tr>
+<tr>
+<td>Memory against the limit</td>
+<td><code>kubectl top pod P</code></td>
+<td>Working set. Says nothing about heap.</td>
+</tr>
+<tr>
+<td>RSS and threads</td>
+<td><code>grep -E 'VmRSS|Threads' /proc/1/status</code></td>
+<td>Works without any Java tool</td>
+</tr>
+<tr>
+<td>What each thread is doing</td>
+<td><code>jstack 1</code> or <code>kill -3 1</code></td>
+<td>Take three, ten seconds apart. Stuck threads do not move.</td>
+</tr>
+<tr>
+<td>Thread leak?</td>
+<td><code>cat /proc/1/task/*/comm | sort | uniq -c | sort -rn</code></td>
+<td>One name in the thousands = a leak</td>
+</tr>
+<tr>
+<td>Heap and GC health</td>
+<td><code>jstat -gcutil 1 1000</code></td>
+<td><code>O</code> near 100 with <code>FGC</code> climbing = thrash</td>
+</tr>
+<tr>
+<td>The flags Java really has</td>
+<td><code>jcmd 1 VM.flags</code></td>
+<td>Trust this over the Dockerfile</td>
+</tr>
+<tr>
+<td>Open descriptors</td>
+<td><code>ls /proc/1/fd | wc -l</code></td>
+<td>Compare with <code>grep 'open files' /proc/1/limits</code></td>
+</tr>
+<tr>
+<td>Who is PID 1?</td>
+<td><code>tr '\0' ' ' &lt; /proc/1/cmdline</code></td>
+<td>Should start with your program, not <code>sh</code></td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="01-request-path.html"><small>Previous</small>How a request reaches a service</a><a class="nx" href="03-kubernetes.html"><small>Next</small>Kubernetes essentials</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-everything-is-a-process">1. The one idea: everything is a process</a></li><li><a href="#2-inside-a-process-threads-descriptors-signals">2. Inside a process: threads, descriptors, signals</a></li><li><a href="#3-memory-what-it-has-what-it-uses-who-kills-it">3. Memory: what it has, what it uses, who kills it</a></li><li><a href="#4-vms-and-containers-two-kinds-of-wall">4. VMs and containers: two kinds of wall</a></li><li><a href="#5-the-jvm-inside-a-container">5. The JVM inside a container</a></li><li><a href="#6-what-a-typical-setup-looks-like">6. What a typical setup looks like</a></li><li><a href="#7-where-it-bites-running-but-not-working">7. Where it bites: Running, but not working</a></li><li><a href="#8-practice">8. Practice</a></li><li><a href="#9-cheat-sheet">9. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

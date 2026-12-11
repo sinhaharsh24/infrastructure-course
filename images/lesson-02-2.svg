@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 254.0" role="img" aria-label="Left: VMs each with their own kernel on a hypervisor. Right: containers sharing one kernel"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="254.0" fill="#F2F4F6"/>
+        <text x="0" y="14" class="svg-title svg-accent">VIRTUAL MACHINES</text>
+        <rect x="0" y="28" width="195" height="120" rx="9" class="fill-surface stroke-line"/>
+        <rect x="205" y="28" width="195" height="120" rx="9" class="fill-surface stroke-line"/>
+        <text x="14" y="52" class="svg-label svg-ink">java (shop-api)</text><text x="14" y="72" class="svg-label svg-ink">cron, sshd, scripts</text><text x="14" y="92" class="svg-label svg-muted">/etc/hosts, files: persist</text><text x="14" y="130" class="svg-label svg-accent">own kernel</text>
+        <text x="219" y="52" class="svg-label svg-ink">another app</text><text x="219" y="92" class="svg-label svg-muted">own disk, own users</text><text x="219" y="130" class="svg-label svg-accent">own kernel</text>
+        <rect x="0" y="158" width="400" height="30" rx="7" class="fill-sunken stroke-line"/><text x="14" y="178" class="svg-label svg-muted">hypervisor</text>
+        <rect x="0" y="194" width="400" height="30" rx="7" class="fill-sunken stroke-line"/><text x="14" y="214" class="svg-label svg-muted">physical machine</text>
+        <text x="480" y="14" class="svg-title svg-accent">CONTAINERS</text>
+        <rect x="480" y="28" width="130" height="80" rx="9" class="fill-surface stroke-accent"/>
+        <rect x="620" y="28" width="130" height="80" rx="9" class="fill-surface stroke-accent"/>
+        <rect x="760" y="28" width="130" height="80" rx="9" class="fill-surface stroke-accent"/>
+        <text x="492" y="52" class="svg-label svg-ink">java</text><text x="492" y="72" class="svg-label svg-muted">own file view</text><text x="492" y="92" class="svg-label svg-muted">mem ≤ 4 GiB</text>
+        <text x="632" y="52" class="svg-label svg-ink">java</text><text x="632" y="72" class="svg-label svg-muted">own file view</text><text x="632" y="92" class="svg-label svg-muted">mem ≤ 2 GiB</text>
+        <text x="772" y="52" class="svg-label svg-ink">Go binary</text><text x="772" y="72" class="svg-label svg-muted">own file view</text><text x="772" y="92" class="svg-label svg-muted">own limit</text>
+        <rect x="480" y="118" width="410" height="30" rx="7" class="fill-sunken stroke-accent"/><text x="494" y="138" class="svg-label svg-accent">ONE shared kernel: namespaces + cgroups</text>
+        <rect x="480" y="158" width="410" height="30" rx="7" class="fill-sunken stroke-line"/><text x="494" y="178" class="svg-label svg-muted">node (usually itself a VM)</text>
+        <rect x="480" y="194" width="410" height="30" rx="7" class="fill-sunken stroke-line"/><text x="494" y="214" class="svg-label svg-muted">physical machine</text>
+      </svg>

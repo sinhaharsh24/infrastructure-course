@@ -1,0 +1,625 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cloud migrations: moving a running system · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html" aria-current=page><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 16 of 16 · about 20 min</p><h1 id="cloud-migrations-moving-a-running-system">Cloud migrations: moving a running system</h1>
+<p>Copying the software is the easy part. <strong>A migration fails on the things that still remember the old address</strong>: an IP in a constant, a line in a hosts file, a Kafka offset, a timer on a server nobody listed. This capstone uses every earlier lesson to explain why, and ends with a checklist you can use.</p>
+<h2 id="1-the-one-idea-you-are-moving-an-address-not-a-machine">1. The one idea: you are moving an address, not a machine</h2>
+<p>This lesson leans on lessons <a href="01-request-path.html">01</a>, <a href="04-internal-networking.html">04</a>, <a href="05-config-secrets.html">05</a>, <a href="11-kafka.html">11</a> and <a href="12-batch-jobs-scheduling.html">12</a>. You can read it alone, and follow the links when a term is new.</p>
+<p>Suppose you run a shop and move to a new building. Moving the shelves takes a weekend. The trouble comes over the following months: suppliers with the old address on file, a map that was never updated, a customer who walks there from habit. None of them will tell you they have the old address. They will simply turn up at the wrong building.</p>
+<p>A service is the same. Its <strong>state</strong> (data) and its <strong>address</strong> (how callers find it) are the hard parts. The program itself is just a file that runs anywhere.</p>
+<figure><img src="../images/lesson-16-1.svg" alt="A migration moves code, state and addresses; code is easy, state is hard, addresses are invisible" /><figcaption>Effort goes to the boxes we can see. Outages come from the one we cannot.</figcaption></figure>
+<p>Why are migrations so risky compared with ordinary deploys?</p>
+<ul>
+<li><strong>They break assumptions nobody wrote down.</strong> &quot;The database is half a millisecond away&quot; was true for years, so nobody recorded it as a requirement.</li>
+<li><strong>Both worlds are alive at once.</strong> For days there are two of everything, and every caller may pick either.</li>
+<li><strong>Rollback decays.</strong> A deploy can usually be undone. Once the new database has accepted writes, going back loses them.</li>
+<li><strong>Everything changes together</strong>, so when something breaks there are a hundred suspects.</li>
+</ul>
+<blockquote class="rule">
+<p><strong>Rule: inventory beats heroics.</strong> Nearly every serious failure below is a dependency missing from a list. Time spent building the list before the move is cheaper than any amount of skill during it.</p>
+</blockquote>
+<h2 id="2-the-shape-of-a-migration-a-long-tail">2. The shape of a migration: a long tail</h2>
+<p>Here is an invented timeline for an online shop moving from Cloud A to Cloud B. Notice how long after the cutover the last items appear.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>When</th>
+<th>Event</th>
+<th>Loud or quiet?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Week −6</td>
+<td>Networks joined by VPN; new clusters built</td>
+<td>–</td>
+</tr>
+<tr>
+<td>Week −2</td>
+<td>New Kafka cluster formed, deliberately empty; database replicas syncing</td>
+<td>–</td>
+</tr>
+<tr>
+<td>Day 0, 02:00</td>
+<td>DNS for the shop moved; databases promoted</td>
+<td>–</td>
+</tr>
+<tr>
+<td>Day 0, 02:30</td>
+<td><code>checkout</code> slow: its database is in the other cloud</td>
+<td><strong>Loud</strong></td>
+</tr>
+<tr>
+<td>Day 1</td>
+<td>Invoice downloads return 503: an old IP in a config default</td>
+<td>Loud, misleading</td>
+</tr>
+<tr>
+<td>Day 6</td>
+<td>CSV uploads fail one time in five: one VM with an old hosts file</td>
+<td>Intermittent</td>
+</tr>
+<tr>
+<td>Day 12</td>
+<td>An engineer &quot;fixes&quot; a cron in a repository that no longer deploys anywhere</td>
+<td>Quiet</td>
+</tr>
+<tr>
+<td>Day 15</td>
+<td>Someone asks why loyalty points stopped on day 0</td>
+<td><strong>Silent</strong></td>
+</tr>
+<tr>
+<td>Day 30</td>
+<td>A month-end job calls an address that was switched off on day 20</td>
+<td>Silent until now</td>
+</tr>
+</tbody>
+</table></div>
+<p>The busiest day is day 0. The most <em>expensive</em> discoveries come weeks later, when nobody is watching for them. <strong>A migration has a long tail</strong>, and the tail is made of quiet failures.</p>
+<h2 id="3-step-1--inventory-every-way-a-client-learns-an-address">3. Step 1 · Inventory every way a client learns an address</h2>
+<p>Ask an engineer how callers find a service and they say &quot;DNS&quot;. Here are nine ways, each of which needs a different search. Any one of them can outvote DNS.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>How the address is learnt</th>
+<th>How to find them all</th>
+<th>Does a DNS change fix it?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Public DNS</td>
+<td>Zone export</td>
+<td>Yes, after the TTL</td>
+</tr>
+<tr>
+<td>Private DNS</td>
+<td>Zone export, <strong>from each network</strong></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>/etc/hosts</code></td>
+<td>Read the file on every VM</td>
+<td>No</td>
+</tr>
+<tr>
+<td>IP in code</td>
+<td><code>grep -rnE '10\.0\.0\.[0-9]+'</code> (your own ranges)</td>
+<td>No</td>
+</tr>
+<tr>
+<td>IP in config or a secret</td>
+<td>Same search in config; decode secrets</td>
+<td>No</td>
+</tr>
+<tr>
+<td>Cached in a process</td>
+<td>Restart it, or know its cache time</td>
+<td>Only after restart</td>
+</tr>
+<tr>
+<td>Advertised by the server itself</td>
+<td>Read the server's config</td>
+<td>No</td>
+</tr>
+<tr>
+<td>A name that means two things</td>
+<td>Resolve it from every place</td>
+<td>It <em>is</em> the problem</td>
+</tr>
+<tr>
+<td>Partner allow-lists of <em>your</em> IP</td>
+<td>Ask them, weeks ahead</td>
+<td>No</td>
+</tr>
+</tbody>
+</table></div>
+<p>Three of these deserve explanation.</p>
+<h3 id="the-server-tells-you-where-to-go-next">The server tells you where to go next</h3>
+<p>A Kafka client uses the configured address only for the first contact. The broker replies with the list of <strong>advertised</strong> names, and the client connects to <em>those</em> (<a href="11-kafka.html">Lesson 11</a>). If the brokers advertise short host names that do not resolve in the new network, a client with a perfectly correct bootstrap address still cannot work. The right fix is to advertise names that resolve everywhere; a DNS search domain in the pods is a common stopgap.</p>
+<h3 id="one-name-two-machines">One name, two machines</h3>
+<p>To keep clients unchanged, it is tempting to give replacement machines <strong>the same hostname</strong> as the originals. During the move both exist, and the same short name resolves to a different machine depending on where you ask. Pods in the new cluster may reach a replica that is not yet the real database.</p>
+<blockquote class="trap">
+<p><strong>Trap: reusing a name removes the error message.</strong> A different name would fail with &quot;not found&quot; and be fixed in a minute. The same name <em>works</em>, against the wrong database. During a dual run, ambiguity is worse than breakage.</p>
+</blockquote>
+<h3 id="machines-nobody-listed">Machines nobody listed</h3>
+<p>Somewhere there is a VM, set up years ago, quietly consuming jobs in competition with your pods. It is not in the infrastructure repository, so it is not in the plan. A good inventory admits its limits: write down &quot;<em>not checked: VMs outside the cluster, values held in secrets</em>&quot;. <strong>The unchecked part of the list is the forecast.</strong></p>
+<h3 id="let-the-network-write-the-list">Let the network write the list</h3>
+<p>Grep finds what you thought of. Traffic finds the rest. The strongest method is to ask the old system who is still calling it, for at least a full week so that weekly jobs appear, and better a month:</p>
+<pre><code class="language-sql"><span class="c1">-- who holds a connection to this database, right now?</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">SUBSTRING_INDEX</span><span class="p">(</span><span class="k">host</span><span class="p">,</span><span class="w"> </span><span class="s1">':'</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">)</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">client</span><span class="p">,</span><span class="w"> </span><span class="k">user</span><span class="p">,</span><span class="w"> </span><span class="k">count</span><span class="p">(</span><span class="o">*</span><span class="p">)</span>
+<span class="k">FROM</span><span class="w"> </span><span class="n">information_schema</span><span class="p">.</span><span class="n">processlist</span><span class="w"> </span><span class="k">GROUP</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">;</span>
+</code></pre>
+<pre><code class="language-bash">ss<span class="w"> </span>-tn<span class="w"> </span>state<span class="w"> </span>established<span class="w"> </span><span class="s1">'( sport = :6379 )'</span><span class="w">      </span><span class="c1"># on a Redis host</span>
+<span class="c1"># and: load-balancer access logs, network flow logs, DNS query logs</span>
+</code></pre>
+<h2 id="4-the-zombie-front-door">4. The zombie front door</h2>
+<p>Here is the commonest migration failure, and why it is confusing.</p>
+<figure><img src="../images/lesson-16-2.svg" alt="After migration the old load balancer stays up with no backends and answers 503 to every client that still remembers it" /><figcaption>The same wrong address gives a clear error or a misleading one, depending only on whether the old front door was removed.</figcaption></figure>
+<p>Worked examples, all from the invented shop:</p>
+<ul>
+<li><strong>A: the default that won.</strong> <code>invoices</code> has a built-in default of <code>http://192.0.2.88</code>, used because the property that should override it was never set (<a href="05-config-secrets.html">Lesson 05</a>). The old load balancer answers 503, the client code turns that into an empty result, and the user sees &quot;something went wrong&quot;.</li>
+<li><strong>B: the 503 that comes and goes.</strong> Uploads are processed by whichever host polls first: a cluster pod, which resolves the name correctly, or one old VM, whose hosts file does not. Same name, two answers, chosen by a race.</li>
+<li><strong>C: the slow door.</strong> A caller uses a public IP that has been released. Nothing answers at all, so calls hang until a timeout rather than failing fast. Slow failure is a third flavour: it uses up the caller's threads (<a href="14-resilience-patterns.html">Lesson 14</a>).</li>
+<li><strong>D: the repository.</strong> An old deploy pipeline targets a deleted cluster. It fails loudly if it runs, but <strong>a person editing that repository believes they have changed production</strong>. Repositories are addresses too. Archive them when they stop being the truth.</li>
+</ul>
+<h3 id="how-to-close-the-door-properly">How to close the door properly</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Stage</th>
+<th>What you do</th>
+<th>What you learn</th>
+<th>Wait</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1. Drain</td>
+<td>Scale backends to zero; <strong>keep the config</strong></td>
+<td>Who complains</td>
+<td>A day</td>
+</tr>
+<tr>
+<td>2. Log</td>
+<td>Keep the door, log every caller's address</td>
+<td><strong>Who still calls</strong>: the rest of your inventory</td>
+<td>Two weeks, including a month-end</td>
+</tr>
+<tr>
+<td>3. Close</td>
+<td>Delete the listener or block it with a firewall</td>
+<td>Clients now fail loudly</td>
+<td>Two weeks</td>
+</tr>
+<tr>
+<td>4. Forward (if you must)</td>
+<td>Answer the old IP <em>inside</em> the new network</td>
+<td>Buys time for unfixable clients</td>
+<td>Give it an end date</td>
+</tr>
+<tr>
+<td>5. Delete</td>
+<td>Remove the machine, then the disk after a backup</td>
+<td>Nothing, if you did 1 to 4</td>
+<td>–</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Scale to zero, then delete</strong> is the correct order, because scaling to zero is reversible in seconds. The mistake is stopping at step one. An undeleted resource also costs money: a stopped VM's disk keeps billing.</p>
+<h2 id="5-step-2--dual-running-and-cut-over">5. Step 2 · Dual running and cut-over</h2>
+<h3 id="four-strategies">Four strategies</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>How</th>
+<th>Good</th>
+<th>Bad</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Big bang</td>
+<td>Stop, copy, start</td>
+<td>Simple; no dual state</td>
+<td>Downtime; all-or-nothing rollback</td>
+</tr>
+<tr>
+<td><strong>Strangler</strong></td>
+<td>Move one route or table at a time behind a router</td>
+<td>Small blast radius; learn as you go</td>
+<td>Long dual period</td>
+</tr>
+<tr>
+<td>Blue/green</td>
+<td>Run both in full, switch at once</td>
+<td>Fast switch and rollback</td>
+<td>Pay twice; state is the hard part</td>
+</tr>
+<tr>
+<td>Weighted shift</td>
+<td>1%, 10%, 50%, 100%</td>
+<td>Finds load problems at 1%</td>
+<td>Needs a load balancer that splits by weight</td>
+</tr>
+</tbody>
+</table></div>
+<p>The <strong>strangler</strong> pattern is named after a vine that grows around a tree until the tree is no longer needed. For data, put a per-table switch in the code, and move each table through: dual write → backfill → shadow read (compare both, serve the old) → new store becomes primary → old writes stop. Go coldest first, so mistakes happen where they matter least.</p>
+<h3 id="dns-cut-over-done-properly">DNS cut-over, done properly</h3>
+<p>A <strong>TTL</strong> tells resolvers how long they may remember an answer. Lower it <em>before</em> the move, and wait for the <strong>old</strong> TTL to pass, because that is what resolvers have already stored.</p>
+<pre><code class="language-text">T − 1 day    record: 192.0.2.10     TTL 3600 → 60   # wait at least one old TTL
+T            record: 198.51.100.10  TTL 60          # ~1 minute for polite clients
+T + 1 day    still watching the old address: any traffic is your missing inventory
+T + 1 week   raise the TTL again
+</code></pre>
+<p>Two warnings. Many clients are not polite: JVMs, connection pools and browsers can keep an old address well past the TTL, so <strong>plan to restart long-lived clients</strong>. And a proxied record (a CDN in front) changes for users almost at once, because the visible address stays the same and only the origin behind it changes.</p>
+<p>Test the new side <em>before</em> moving DNS by sending it real requests with the real name:</p>
+<pre><code class="language-bash">curl<span class="w"> </span>--resolve<span class="w"> </span>shop.example.com:443:198.51.100.10<span class="w"> </span>https://shop.example.com/health
+</code></pre>
+<h3 id="what-parity-checks-cannot-see">What parity checks cannot see</h3>
+<p><strong>Worked example.</strong> The new site passes every check, DNS moves, and pages take ten seconds. Why? A vertical autoscaler has watched <em>idle</em> pods for two weeks, learned that they need almost no CPU, and set a <strong>limit of 100m</strong>, a tenth of one core. Every pod is throttled, and the replica count is already at its maximum.</p>
+<p>Functional checks prove that <strong>one</strong> request works. They say nothing about a thousand. A weighted shift shows it early, at 1%.</p>
+<blockquote class="trap">
+<p><strong>Trap: anything that &quot;learns&quot; learns the wrong thing while idle.</strong> Autoscalers, database buffer caches, JIT compilers and connection pools are all tuned by traffic. A new environment has had none. Fix capacity by hand to match the old side before the switch, and let automation take over a week later.</p>
+</blockquote>
+<h3 id="distance-is-a-dependency">Distance is a dependency</h3>
+<pre><code class="language-text">one query, same cloud           0.5 ms
+one query, across the VPN       10 ms            # 20 times slower
+
+a request making 100 queries:   50 ms   →   1,000 ms
+</code></pre>
+<p>Those figures are illustrative; measure your own. This is why you should <strong>move an application and its database together</strong>. Separate them and you get the strangest kind of outage: the database is <em>idle</em>, every component is healthy, and checkout times out. Only the distance has changed.</p>
+<h3 id="two-copies-of-everything-that-acts">Two copies of everything that acts</h3>
+<p>Anything that <em>does</em> things, rather than answering, will do them <strong>twice</strong> in a dual run: consumers, crons, schedulers inside API pods. For every actor, write down <strong>which side is allowed to act now</strong>:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Actor</th>
+<th>Old side</th>
+<th>New side</th>
+<th>Restore to</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>email-worker</code> consumer</td>
+<td>3 replicas</td>
+<td>0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>nightly-report cron</td>
+<td>active</td>
+<td><code>suspend: true</code></td>
+<td>active</td>
+</tr>
+<tr>
+<td>scheduler inside <code>shop-api</code></td>
+<td>on</td>
+<td>off, by environment variable</td>
+<td>on</td>
+</tr>
+</tbody>
+</table></div>
+<p>Turn the old one off <em>before</em> you turn the new one on. <a href="12-batch-jobs-scheduling.html">Lesson 12</a> explains why a job that runs twice is dangerous when it moves money.</p>
+<h2 id="6-step-3--moving-data-that-will-not-hold-still">6. Step 3 · Moving data that will not hold still</h2>
+<p>You cannot photograph a running river. Every data migration is the same five moves:</p>
+<ol>
+<li><strong>Snapshot.</strong> Copy everything as of a recorded position.</li>
+<li><strong>Catch up.</strong> Replay all changes since that position (replication, or CDC, <a href="15-data-platform.html">Lesson 15</a>) until the lag is close to zero.</li>
+<li><strong>Freeze.</strong> Stop writes to the old side. Wait for lag to reach exactly zero.</li>
+<li><strong>Promote.</strong> Make the new side writable; point clients at it.</li>
+<li><strong>Reverse.</strong> Replicate new → old, so that rollback stays possible.</li>
+</ol>
+<p>Step 5 is the one people skip. Without it, rollback becomes lossy at the first new write. With it, the old side stays a live copy. Rehearsed well, the write freeze lasts a minute or two. The pre-flight list: connectivity from both sides, identical settings, zero lag, no stray transactions.</p>
+<h3 id="the-freeze-is-harder-than-it-looks">The freeze is harder than it looks</h3>
+<p>A freeze has one job: <em>nothing may write to the old side</em>. &quot;Read-only mode&quot; is a request, and three things may ignore it.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>What ignores the freeze</th>
+<th>Why</th>
+<th>What works</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A client logged in as an administrator</td>
+<td>MySQL's <code>read_only</code> does not apply to privileged users</td>
+<td><code>super_read_only</code> (5.7.8 and later), plus <strong>a firewall rule</strong></td>
+</tr>
+<tr>
+<td>An automatic failover manager</td>
+<td>Its job is to make sure <em>something</em> is writable</td>
+<td>Find and pause such automation first</td>
+</tr>
+<tr>
+<td>Clients using a raw IP</td>
+<td>They never follow the DNS change</td>
+<td>Inventory (step 1)</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="worked-example-split-brain">Worked example: split brain</h3>
+<ol>
+<li><strong>03:00:00</strong> The shop's old <code>orders</code> database is set read-only. Seconds later the new one is promoted, its history matching exactly. A textbook cutover.</li>
+<li><strong>03:01:00</strong> At the <em>old</em> site, the automatic failover manager is still running. Its logic: &quot;<em>the primary no longer accepts writes, so it must have failed. Promote a replica.</em>&quot; Sensible for years, and fatal today.</li>
+<li>The old site has a writable primary again. A few pods never noticed the DNS change, and write to it. Both databases accept writes. This is <strong>split brain</strong>.</li>
+<li>Ten minutes later it is noticed. Some hundreds of orders exist only on the old side, and, because both sides hand out auto-increment IDs, some IDs now mean <strong>different orders</strong> on each side.</li>
+<li>The repair is a <strong>three-way merge</strong>: the common starting point, the old side and the new side. Changes that touch a row on only one side apply automatically; conflicts go to a person.</li>
+<li>An <strong>invariant check</strong> proves the result: each account's balance must equal its starting balance plus its successful transactions.</li>
+</ol>
+<p>What makes it survivable is preparation: full binary logs, a guarded merge (each statement re-checks its assumption before writing), and an invariant that can be tested. The cause is an automation that <strong>nobody had listed as a dependency</strong>.</p>
+<blockquote class="rule">
+<p><strong>Rule: fence, do not ask.</strong> To be sure that a server cannot accept writes, make it <em>unable</em> to: block the port, revoke the credential or stop the process. Then kill existing connections, because a firewall rule may not affect those already open. Verify by attempting a write and seeing it refused.</p>
+</blockquote>
+<h3 id="verification-counting-is-not-comparing">Verification: counting is not comparing</h3>
+<p>Four claims are often confused:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Claim</th>
+<th>What it proves</th>
+<th>What it does not</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>&quot;The load finished&quot;</td>
+<td>Rows were sent</td>
+<td>That they arrived, or are right</td>
+</tr>
+<tr>
+<td>&quot;The lag is zero&quot;</td>
+<td>Nothing is waiting</td>
+<td>That nothing was <em>dropped</em> earlier</td>
+</tr>
+<tr>
+<td>&quot;The counts match&quot;</td>
+<td>Same number</td>
+<td>Same contents</td>
+</tr>
+<tr>
+<td>&quot;A sample compared equal, field by field&quot;</td>
+<td>These rows match</td>
+<td>The rest, but you can state the odds</td>
+</tr>
+</tbody>
+</table></div>
+<p>A dashboard can truthfully say &quot;zero failed writes right now&quot; while yesterday's dropped writes are still missing. Compare values. A random sample of 3,000 rows with no mismatch tells you, with about 95% confidence, that fewer than 1 row in 1,000 is wrong. Shadow reads, which compare the two stores on live traffic, are better still.</p>
+<h2 id="7-step-4--state-you-forgot-was-state">7. Step 4 · State you forgot was state</h2>
+<p>Everyone remembers the databases. These are the stores people overlook, because they do not look like data.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>State</th>
+<th>Where it hides</th>
+<th>If you lose it</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Kafka offsets</td>
+<td>Inside the Kafka cluster</td>
+<td>Consumers skip, repeat or refuse to start</td>
+<td><strong>Copy or seed every group on purpose</strong></td>
+</tr>
+<tr>
+<td>Kafka messages</td>
+<td>Same</td>
+<td>Unprocessed events are gone</td>
+<td>Drain before switching, or mirror</td>
+</tr>
+<tr>
+<td>Cluster identity</td>
+<td>ZooKeeper, node metadata</td>
+<td>Nodes refuse to join</td>
+<td>Never copy one node's identity to another</td>
+</tr>
+<tr>
+<td>Cache contents</td>
+<td>Redis, Aerospike</td>
+<td>A stampede on the database</td>
+<td>Replicate, or warm before traffic</td>
+</tr>
+<tr>
+<td>Autoscaler history</td>
+<td>The autoscaler</td>
+<td>Wrong sizes on day one</td>
+<td>Pin sizes</td>
+</tr>
+<tr>
+<td>Log and metric history</td>
+<td>The monitoring stack</td>
+<td>No &quot;what is normal?&quot; for comparison</td>
+<td>Keep the old one readable</td>
+</tr>
+<tr>
+<td>Job markers</td>
+<td>Columns and tables</td>
+<td>Jobs skip work or repeat it</td>
+<td>Read <a href="12-batch-jobs-scheduling.html">Lesson 12</a></td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="worked-example-the-offsets-that-were-never-there">Worked example: the offsets that were never there</h3>
+<p>The shop starts its new Kafka cluster empty on purpose: no messages copied, all consumer groups start fresh. For most groups that is fine: with no saved position, a consumer begins at the end, or the beginning.</p>
+<p>The <code>loyalty-points</code> consumer is configured <code>auto.offset.reset=none</code>, which means &quot;<em>if I have no position, stop</em>&quot;. It is a cautious setting, chosen so that points would never be silently skipped. On the new cluster it throws <code>NoOffsetForPartitionException</code> on every start. The pod stays up. <strong>A setting meant to prevent silent loss causes it</strong>, because nobody is alerted to the exception. By the time a customer complains, Kafka's retention has passed and the events are gone.</p>
+<p>The check takes one command per group, before cutover:</p>
+<pre><code class="language-bash">kafka-consumer-groups.sh<span class="w"> </span>--bootstrap-server<span class="w"> </span>kafka.example.com:9092<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--describe<span class="w"> </span>--group<span class="w"> </span>loyalty-points
+
+<span class="c1"># no committed offsets? decide on purpose (the group must not be running):</span>
+kafka-consumer-groups.sh<span class="w"> </span>--bootstrap-server<span class="w"> </span>kafka.example.com:9092<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--group<span class="w"> </span>loyalty-points<span class="w"> </span>--topic<span class="w"> </span>orders<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--reset-offsets<span class="w"> </span>--to-earliest<span class="w"> </span>--execute
+</code></pre>
+<p>Seed it to <em>earliest</em> on the empty topic before the producers move, and nothing is lost. If you mirror the topics instead, MirrorMaker 2 can translate offsets and sync them for you (<code>sync.group.offsets.enabled=true</code>).</p>
+<h3 id="worked-example-software-that-assumes-it-never-moves">Worked example: software that assumes it never moves</h3>
+<p>A storage client connects to a coordinator whose pod restarts, and comes back 30 seconds later <strong>with a new IP</strong>. The client stays down for twenty minutes. It re-resolves the name correctly, but calls already in flight had no timeout, and its connection logic patiently retries the old address. Every worker thread ends up waiting.</p>
+<p>Those settings are sensible in a data centre, where a server keeps its address for years and a patient client rides out a reboot. In Kubernetes an address lives as long as a pod. <strong>Old software carries the assumptions of the world it was written for.</strong> When you move it, list those assumptions: fixed addresses, local disks, a clock, one process per machine.</p>
+<h2 id="8-step-5--run-it-like-an-operation">8. Step 5 · Run it like an operation</h2>
+<p>The technical steps above are half of it. The rest is how you keep a hundred simultaneous changes understandable.</p>
+<p><strong>Three states, never one.</strong> Keep <strong>planned</strong>, <strong>merged</strong> and <strong>applied</strong> apart, and record the <strong>observed</strong> state. Much confusion during a migration is one person saying &quot;done&quot; meaning merged, and another hearing applied.</p>
+<p><strong>A log where every row has an undo.</strong> For every change, record: <em>when, who asked, what changed, who approved, how it was verified, how to undo it</em>. The undo is the exact command, with old values, <strong>written before the change is made</strong>. At two in the morning nobody invents a correct rollback, but anybody can paste one.</p>
+<p><strong>Decide rollback rules in daylight.</strong> Agree three things beforehand: the <strong>trigger</strong> (a number, such as 5xx above 1% for five minutes), the <strong>person</strong> who decides, and the <strong>point of no return</strong> after which you only fix forward. Without them, a DNS record gets moved back and forth by two people with different evidence.</p>
+<p><strong>Distrust your own snapshot.</strong> A status script with no cluster credentials may print &quot;clusters: none&quot;. It means &quot;I could not look&quot;, and it reads as &quot;there is nothing there&quot;. Make tools print <em>unknown</em> and <em>zero</em> differently.</p>
+<p><strong>Order matters.</strong> Inventory, then bridge the two networks, then replicate the data, then cut over <strong>an application together with its database</strong>, then watch the <em>old</em> side, then close it. Repeat per group of services that talk to each other constantly, smallest first. Any caller seen on the old side sends you back to the inventory.</p>
+<h2 id="9-the-checklist">9. The checklist</h2>
+<p><strong>Weeks before</strong></p>
+<ul class="contains-task-list">
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Every caller of every service listed, from <em>traffic</em> as well as from code. Items not checked are written down as not checked.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Code, config, secrets, hosts files, cron tabs and partner allow-lists searched for old addresses. Each hit is fixed or marked dead.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Every required address <strong>fails at start-up</strong> if unset, rather than falling back to a default.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Every <em>actor</em> (consumer, cron, scheduler, timer, watchdog) listed, with the side that may act. <strong>Include the automations on the old servers.</strong></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Every Kafka consumer group listed, with its reset policy.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> New outbound IPs given to partners. They are slow.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Monitoring in the new place <em>first</em>, with freshness and &quot;too little traffic&quot; alerts.</li>
+</ul>
+<p><strong>The day before</strong></p>
+<ul class="contains-task-list">
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> TTLs lowered, and one old TTL waited out.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Capacity pinned to match the old side. Autoscalers told to observe only.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Rollback written out as commands. Trigger, owner and point of no return agreed.</li>
+</ul>
+<p><strong>The cutover</strong></p>
+<ul class="contains-task-list">
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Freeze by <em>fencing</em>: block the port, kill sessions, <strong>try a write and see it fail</strong>.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Replication lag exactly zero; settings compared; no stray transactions.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Promote. Start reverse replication. Switch the address. Restart long-lived clients.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Seed consumer offsets. Enable actors on the new side only after they are off on the old.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Re-point every downstream reader: CDC, replicas, dashboards, backups.</li>
+</ul>
+<p><strong>After</strong></p>
+<ul class="contains-task-list">
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Watch <em>business</em> numbers (orders, payments, sign-ups) per hour against last week, not just errors.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Log every caller still reaching the old address. Fix each one.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> At day 3, 10 and 30: freshness check on every derived table. Quiet failures live here.</li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Close the old door. Archive old repositories and pipelines. Delete, then check the bill.</li>
+</ul>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>This lesson's failure</th>
+<th>Lesson that explains it</th>
+<th>Checklist line that catches it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>503 from an empty load balancer</td>
+<td><a href="01-request-path.html">01</a>, <a href="04-internal-networking.html">04</a></td>
+<td>Close the old door</td>
+</tr>
+<tr>
+<td>Default IP wins because a key is unset</td>
+<td><a href="05-config-secrets.html">05</a></td>
+<td>Required addresses fail at start-up</td>
+</tr>
+<tr>
+<td>Pods throttled to a tenth of a core</td>
+<td><a href="03-kubernetes.html">03</a></td>
+<td>Capacity pinned</td>
+</tr>
+<tr>
+<td>Old pipeline deploys to nothing</td>
+<td><a href="06-deployment-gitops.html">06</a></td>
+<td>Archive old repositories</td>
+</tr>
+<tr>
+<td>Split brain</td>
+<td><a href="07-relational-databases.html">07</a></td>
+<td>Freeze by fencing; list automations</td>
+</tr>
+<tr>
+<td>Consumer with no offsets</td>
+<td><a href="11-kafka.html">11</a></td>
+<td>Seed offsets</td>
+</tr>
+<tr>
+<td>Crons on both sides</td>
+<td><a href="12-batch-jobs-scheduling.html">12</a></td>
+<td>Actors listed, one side acts</td>
+</tr>
+<tr>
+<td>Nobody notices for weeks</td>
+<td><a href="13-observability.html">13</a>, <a href="15-data-platform.html">15</a></td>
+<td>Freshness checks at 3, 10, 30 days</td>
+</tr>
+<tr>
+<td>Threads parked on a dead address</td>
+<td><a href="14-resilience-patterns.html">14</a></td>
+<td>Every caller listed; old addresses fixed</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="10-practice">10. Practice</h2>
+<p><strong>Q1.</strong> You changed a service's DNS an hour ago (TTL 60). The old load balancer still receives 3% of requests. Give three explanations and how you would tell them apart.</p>
+<details><summary>Reasoning</summary>
+<p>(1) Raw IPs or hosts files: those clients never asked DNS, so the traffic stays flat for ever. (2) Long-lived processes with a cached address or open connection: traffic falls as they restart. (3) Resolvers ignoring the TTL: usually outside clients, and it fades over hours. Look at the caller addresses in the access log. Internal addresses mean (1) or (2); restart one such client, and if it moves over, it was (2).</p>
+</details>
+<p><strong>Q2.</strong> A teammate plans to move the application this week and its database next week, &quot;to reduce risk by changing one thing at a time&quot;. What do you ask?</p>
+<details><summary>Reasoning</summary>
+<p>How many database calls does one request make, and what is the round-trip time between the sites? At 10 ms each, 100 sequential calls add a second to every request, and tight timeouts begin to fail. Changing one thing at a time is a good instinct, but the app and its database are <em>one thing</em>: they talk constantly. Slice by groups that rarely talk to each other.</p>
+</details>
+<p><strong>Q3.</strong> The old database is read-only, the new one is promoted, and 30 minutes later you find that the old one has accepted 200 new writes. What do you do first, and what do you <em>not</em> do?</p>
+<details><summary>Reasoning</summary>
+<p>First, stop the bleeding: fence the old side at the network, kill its sessions and find what made it writable, or it will happen again. Second, preserve evidence: keep its binary logs. Do <strong>not</strong> roll back (the new side has 30 minutes of real writes), and do <strong>not</strong> start replication between them or blindly copy rows across, because the same IDs may now mean different records. Then merge three ways, with an invariant to check the result.</p>
+</details>
+<p><strong>Q4.</strong> It is three weeks after a migration and all dashboards are green. Your manager asks whether it is finished. How do you answer?</p>
+<details><summary>Reasoning</summary>
+<p>Not on green dashboards alone: silent failures are green too. Show three things: the old addresses have received no traffic for two weeks, including a month-end; every derived table is fresh; and the totals that matter match an independent source. If those hold, close the old doors and wait once more. It is finished when the old side is deleted and nothing changed.</p>
+</details>
+<h2 id="11-cheat-sheet">11. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Command</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>What does the name resolve to, for the app?</td>
+<td><code>getent hosts NAME</code> (run it on the actual host or pod)</td>
+</tr>
+<tr>
+<td>Any frozen hosts entries?</td>
+<td><code>cat /etc/hosts</code> on every VM</td>
+</tr>
+<tr>
+<td>Does the new side work before DNS moves?</td>
+<td><code>curl --resolve HOST:443:NEW_IP https://HOST/path</code></td>
+</tr>
+<tr>
+<td>Who is connected to the old database?</td>
+<td><code>information_schema.processlist</code>, grouped by host</td>
+</tr>
+<tr>
+<td>Is the replica caught up?</td>
+<td><code>SHOW REPLICA STATUS</code> (lag 0 <strong>and</strong> both threads running)</td>
+</tr>
+<tr>
+<td>Has the new side got everything?</td>
+<td><code>SELECT GTID_SUBTRACT(old_set, new_set)</code> is empty</td>
+</tr>
+<tr>
+<td>Any stray writes on the new side?</td>
+<td><code>SELECT GTID_SUBTRACT(new_set, old_set)</code> is empty, before promotion</td>
+</tr>
+<tr>
+<td>Does a consumer group have a position?</td>
+<td><code>kafka-consumer-groups.sh --describe --group G</code></td>
+</tr>
+<tr>
+<td>Are there backends behind the door?</td>
+<td><code>kubectl get endpointslices</code>, or your load balancer's health page</td>
+</tr>
+<tr>
+<td>Is the derived data fresh?</td>
+<td><code>SELECT now(), max(created_at) FROM t</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>That is the end of the course. Pick the failure you found most surprising, and look for its twin in a system you know. Then check one address you are sure about.</p>
+</article><div class="pn"><a href="15-data-platform.html"><small>Previous</small>Data platform basics</a><a class="nx" href="../index.html"><small>Finished</small>Course home</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-you-are-moving-an-address-not-a-machine">1. The one idea: you are moving an address, not a machine</a></li><li><a href="#2-the-shape-of-a-migration-a-long-tail">2. The shape of a migration: a long tail</a></li><li><a href="#3-step-1--inventory-every-way-a-client-learns-an-address">3. Step 1 · Inventory every way a client learns an address</a></li><li><a href="#4-the-zombie-front-door">4. The zombie front door</a></li><li><a href="#5-step-2--dual-running-and-cut-over">5. Step 2 · Dual running and cut-over</a></li><li><a href="#6-step-3--moving-data-that-will-not-hold-still">6. Step 3 · Moving data that will not hold still</a></li><li><a href="#7-step-4--state-you-forgot-was-state">7. Step 4 · State you forgot was state</a></li><li><a href="#8-step-5--run-it-like-an-operation">8. Step 5 · Run it like an operation</a></li><li><a href="#9-the-checklist">9. The checklist</a></li><li><a href="#10-practice">10. Practice</a></li><li><a href="#11-cheat-sheet">11. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

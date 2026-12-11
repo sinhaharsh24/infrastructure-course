@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 214.0" role="img" aria-label="CronJob creates Jobs, a Job creates pods, a pod runs containers; concurrencyPolicy, backoffLimit and restartPolicy act at different layers"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="214.0" fill="#F2F4F6"/><defs><marker id="ar032" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+<rect x="0" y="28" width="200" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="10" y="48" class="svg-label svg-ink">CronJob</text>
+<text x="10" y="64" class="svg-label svg-muted">creates a Job on a tick</text>
+<path d="M200 59 L246 59" class="stroke-muted" marker-end="url(#ar032)"/>
+<rect x="250" y="28" width="200" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="260" y="48" class="svg-label svg-ink">Job</text>
+<text x="260" y="64" class="svg-label svg-muted">wants one success</text>
+<path d="M450 59 L496 59" class="stroke-muted" marker-end="url(#ar032)"/>
+<rect x="500" y="28" width="180" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="510" y="48" class="svg-label svg-ink">Pod</text>
+<text x="510" y="64" class="svg-label svg-muted">one attempt</text>
+<path d="M680 59 L726 59" class="stroke-muted" marker-end="url(#ar032)"/>
+<rect x="730" y="28" width="160" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="740" y="48" class="svg-label svg-ink">Container</text>
+<text x="740" y="64" class="svg-label svg-muted">your script</text>
+<text x="0" y="118" class="svg-label svg-accent">concurrencyPolicy</text>
+<text x="0" y="136" class="svg-label svg-muted">may two Jobs overlap?</text>
+<text x="250" y="118" class="svg-label svg-accent">backoffLimit</text>
+<text x="250" y="136" class="svg-label svg-muted">how many failed pods</text>
+<text x="250" y="152" class="svg-label svg-muted">before giving up? default 6</text>
+<text x="500" y="118" class="svg-label svg-accent">restartPolicy</text>
+<text x="500" y="136" class="svg-label svg-muted">restart in the same pod,</text>
+<text x="500" y="152" class="svg-label svg-muted">or fail the pod?</text>
+<text x="730" y="118" class="svg-label svg-accent">exit code</text>
+<text x="730" y="136" class="svg-label svg-muted">0 = success, and</text>
+<text x="730" y="152" class="svg-label svg-muted">nothing else counts</text>
+</svg>

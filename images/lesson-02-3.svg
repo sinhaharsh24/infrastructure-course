@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 214.0" role="img" aria-label="Three bars comparing heap cap to container limit: one far below the limit, one at about two thirds, one above the limit"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="214.0" fill="#F2F4F6"/>
+        <text x="0" y="14" class="svg-title svg-accent">HEAP CAP (-Xmx) vs CONTAINER LIMIT</text>
+        <text x="0" y="46" class="svg-label svg-ink">stock-worker</text>
+        <rect x="170" y="32" width="560" height="22" rx="5" class="fill-sunken stroke-line"/><rect x="170" y="32" width="140" height="22" rx="5" class="svg-accent"/>
+        <text x="742" y="47" class="svg-label svg-muted">1 of 4 GiB</text>
+        <text x="170" y="72" class="svg-label svg-warn">heap full at 25% of the limit → Java errors, no restart</text>
+        <text x="0" y="106" class="svg-label svg-ink">orders</text>
+        <rect x="170" y="92" width="560" height="22" rx="5" class="fill-sunken stroke-line"/><rect x="170" y="92" width="373" height="22" rx="5" class="svg-accent"/>
+        <text x="742" y="107" class="svg-label svg-muted">4 of 6 GiB</text>
+        <text x="0" y="146" class="svg-label svg-ink">search-indexer</text>
+        <rect x="170" y="132" width="560" height="22" rx="5" class="fill-sunken stroke-line"/><rect x="170" y="132" width="597" height="22" rx="5" class="svg-danger"/>
+        <text x="778" y="147" class="svg-label svg-muted">8 of 7.5 GiB</text>
+        <text x="170" y="172" class="svg-label svg-danger">heap may grow past the limit → kernel kills first</text>
+      </svg>

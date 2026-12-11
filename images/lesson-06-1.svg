@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 224.0" role="img" aria-label="Source code is built into an image, the image tag is written into a git repository, and a controller makes the cluster match"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="224.0" fill="#F2F4F6"/><defs><marker id="ar061" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+<text x="0" y="14" class="svg-title svg-accent">CI: MAKE AN ARTIFACT</text>
+<rect x="0" y="28" width="130" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="10" y="48" class="svg-label svg-ink">commit</text>
+<text x="10" y="64" class="svg-label svg-muted">3f9c2ab</text>
+<path d="M130 59 L162 59" class="stroke-muted" marker-end="url(#ar061)"/>
+<rect x="166" y="28" width="150" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="176" y="48" class="svg-label svg-ink">build + test</text>
+<text x="176" y="64" class="svg-label svg-muted">compile, test</text>
+<path d="M316 59 L348 59" class="stroke-muted" marker-end="url(#ar061)"/>
+<rect x="352" y="28" width="150" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="362" y="48" class="svg-label svg-ink">image</text>
+<text x="362" y="64" class="svg-label svg-muted">shop-api:3f9c2ab</text>
+<text x="530" y="14" class="svg-title svg-accent">CD: CHANGE WHAT SHOULD RUN</text>
+<path d="M502 59 L526 59" class="stroke-muted" marker-end="url(#ar061)"/>
+<rect x="530" y="28" width="170" height="62" rx="9" class="fill-sunken stroke-accent"/>
+<text x="540" y="48" class="svg-label svg-ink">git: values.yaml</text>
+<text x="540" y="64" class="svg-label svg-muted">tag: &quot;3f9c2ab&quot;</text>
+<path d="M700 59 L732 59" class="stroke-muted" marker-end="url(#ar061)"/>
+<rect x="736" y="28" width="154" height="62" rx="9" class="fill-surface stroke-line"/>
+<text x="746" y="48" class="svg-label svg-ink">cluster</text>
+<text x="746" y="64" class="svg-label svg-muted">makes it true</text>
+<text x="0" y="126" class="svg-label svg-muted">Question: is this code good?</text>
+<text x="530" y="126" class="svg-label svg-muted">Question: is it running, and where?</text>
+<text x="0" y="146" class="svg-label svg-muted">Output: an image that never changes</text>
+<text x="530" y="146" class="svg-label svg-muted">Output: a changed line, then changed pods</text>
+</svg>

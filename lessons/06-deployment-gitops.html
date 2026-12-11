@@ -1,0 +1,450 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Deployment and GitOps · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html" aria-current=page><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 06 of 16 · about 20 min</p><h1 id="deployment-and-gitops">Deployment and GitOps</h1>
+<p>A deployment is not &quot;running a script&quot;. It is changing a record of what should be running, then getting the running system to match that record. Teams differ mainly in where the record lives: in somebody's terminal history, in a pipeline log, or in git. The habit to take away: <strong>if you cannot say where the desired state is written down, you cannot say what is deployed, and you cannot safely roll back.</strong></p>
+<p>All the examples use an invented online shop. Names and numbers are illustrative.</p>
+<h2 id="1-the-one-idea-a-deploy-changes-a-record-not-a-machine">1. The one idea: a deploy changes a record, not a machine</h2>
+<p>It helps to have read <a href="03-kubernetes.html">Kubernetes</a> (Deployments and reconciliation). If you have ever merged a pull request and wondered whether it was live yet, this lesson is for you.</p>
+<p>Four questions describe any deployment system. Ask them everywhere:</p>
+<ol>
+<li><strong>What</strong> is being deployed? An artifact that never changes once built, or whatever was on the build machine that day?</li>
+<li><strong>Where</strong> is it written down that version X should be running?</li>
+<li><strong>Who</strong> makes reality match: a person, a pipeline, or a loop inside the cluster?</li>
+<li><strong>How</strong> do you go back?</li>
+</ol>
+<p>A weak system answers &quot;the latest&quot;, &quot;I think it is in the pipeline log&quot;, &quot;whoever clicked&quot;, and &quot;redeploy the old branch, if it still builds&quot;. A strong one answers &quot;image <code>3f9c2ab</code>&quot;, &quot;this line in git&quot;, &quot;a controller&quot;, and &quot;revert that line&quot;.</p>
+<figure><img src="../images/lesson-06-1.svg" alt="Source code is built into an image, the image tag is written into a git repository, and a controller makes the cluster match" /><figcaption>The two halves of delivery. The tag in the middle is the only thing they share.</figcaption></figure>
+<h3 id="ci-and-cd-are-different-questions">CI and CD are different questions</h3>
+<p><strong>Continuous integration</strong> asks whether the code is good. On every push it merges, compiles and tests, so that problems appear within minutes of being written. <strong>Continuous delivery</strong> keeps every good build ready to release. <strong>Continuous deployment</strong> goes one further, and releases it with no human click.</p>
+<p>Having a pipeline does not mean you have all three. If the build skips its tests and the deploy step waits for a click, what you have is a continuous <em>build</em> followed by a manual release. That can be a sensible choice, but know which one you have, because a green tick means something different in each.</p>
+<h2 id="2-artifacts-images-tags-and-registries">2. Artifacts, images, tags and registries</h2>
+<p>The <strong>artifact</strong> is what comes out of the build, usually a container image. The central rule is <strong>build once, deploy many</strong>: the same bytes that were tested are the bytes that run in production. If you rebuild for each environment, you have not tested what you run.</p>
+<h3 id="tags-and-digests">Tags and digests</h3>
+<p>A <strong>registry</strong> stores images. A <strong>tag</strong> is a label pointing at an image, and labels can be moved. A <strong>digest</strong> (<code>sha256:…</code>) is a fingerprint of the content, and cannot.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Reference</th>
+<th>Can it change underneath you?</th>
+<th>Use</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>shop-api:latest</code></td>
+<td>Constantly</td>
+<td>Never in production</td>
+</tr>
+<tr>
+<td><code>shop-api:v2.3</code></td>
+<td>Only if somebody re-pushes</td>
+<td>Releases for humans</td>
+</tr>
+<tr>
+<td><code>shop-api:3f9c2ab</code> (git SHA)</td>
+<td>Only if that commit is rebuilt and re-pushed</td>
+<td>A good default: you can read the running code</td>
+</tr>
+<tr>
+<td><code>shop-api@sha256:9f…</code></td>
+<td>Never</td>
+<td>Strictest; good for audits</td>
+</tr>
+</tbody>
+</table></div>
+<p>Many registries can also make tags immutable, which turns the third row into a guarantee.</p>
+<p>Tagging with the git SHA gives you a superpower. From a running pod you can get to the exact source:</p>
+<pre><code class="language-bash">kubectl<span class="w"> </span>-n<span class="w"> </span>shop<span class="w"> </span>get<span class="w"> </span>deploy<span class="w"> </span>shop-api<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.spec.template.spec.containers[0].image}'</span>
+<span class="c1"># registry.example.com/shop-api:3f9c2ab</span>
+
+git<span class="w"> </span>show<span class="w"> </span>3f9c2ab<span class="w">    </span><span class="c1"># the code that is meant to be running, not a guess</span>
+</code></pre>
+<p>Do this <strong>first</strong> in any investigation. A surprising number of &quot;the fix does not work&quot; reports are really &quot;the fix is not deployed&quot;.</p>
+<blockquote class="trap">
+<p><strong>Trap: the tag does not name everything in the image.</strong>
+Suppose a build clones a second repository (templates, property files) at its newest commit and bakes it in. The tag records only the first repository. Build the same commit on Monday and on Friday and you get two different images with one name. With <code>imagePullPolicy: IfNotPresent</code>, a node that already holds Monday's copy will not fetch Friday's, so two pods with the same tag can behave differently. An artifact is reproducible only if <strong>all</strong> of its inputs are pinned: base image, dependencies and any configuration baked in.</p>
+</blockquote>
+<p>It also means that rolling back the code rolls back that configuration. <a href="05-config-secrets.html">Configuration and secrets</a> covers how to keep the two apart.</p>
+<h2 id="3-push-based-deploys">3. Push-based deploys</h2>
+<p>In the <strong>push</strong> model, the pipeline holds credentials for the cluster and runs commands against it:</p>
+<pre><code class="language-bash">docker<span class="w"> </span>build<span class="w"> </span>-t<span class="w"> </span><span class="s2">"</span><span class="nv">$IMAGE</span><span class="s2">"</span><span class="w"> </span>.
+docker<span class="w"> </span>push<span class="w"> </span><span class="s2">"</span><span class="nv">$IMAGE</span><span class="s2">"</span>
+envsubst<span class="w"> </span>&lt;<span class="w"> </span>deployment.yaml<span class="w"> </span><span class="p">|</span><span class="w"> </span>kubectl<span class="w"> </span>apply<span class="w"> </span>-f<span class="w"> </span>-
+kubectl<span class="w"> </span>rollout<span class="w"> </span>status<span class="w"> </span>deployment/shop-api<span class="w"> </span>--timeout<span class="o">=</span>5m
+</code></pre>
+<p>It is simple and easy to follow, and for a small team it is fine. Its weaknesses are structural:</p>
+<ul>
+<li><strong>The record is a log.</strong> What should be running is whatever the last successful run applied. Two people running two branches overwrite each other, and only the log knows.</li>
+<li><strong>Drift is invisible.</strong> If someone edits the cluster by hand, nothing notices until the next deploy overwrites it.</li>
+<li><strong>Deleting does not delete.</strong> <code>kubectl apply</code> creates and updates. Remove a CronJob's file from the repository, and the CronJob keeps running.</li>
+<li><strong>The pipeline is a master key.</strong> Anyone who can edit the pipeline can do whatever its credentials allow.</li>
+<li><strong>Green may mean nothing.</strong> <code>kubectl apply</code> succeeds when the API server has <em>saved</em> the object. Leave out the <code>rollout status</code> line above and the step passes even if every new pod crashes. Adding <code>--validate=false</code> is worse: it hides misspelt fields, which are then silently dropped.</li>
+</ul>
+<h2 id="4-gitops-the-cluster-pulls">4. GitOps: the cluster pulls</h2>
+<p><strong>GitOps</strong> turns the arrow round. The desired state lives in a git repository. A controller <em>inside</em> the cluster watches that repository and reconciles. The pipeline never touches the cluster; it only commits.</p>
+<figure><img src="../images/lesson-06-2.svg" alt="Push: pipeline applies to cluster directly. Pull: pipeline commits to git and Argo CD inside the cluster pulls and reconciles, reverting manual changes" /><figcaption>The same deploy under both models. In the second, git is both the request and the record.</figcaption></figure>
+<p>It is the Kubernetes control loop again, with git as the source of the desired state. You get an audit log (<code>git log</code>), review (pull requests), rollback (<code>git revert</code>) and a large part of disaster recovery (point a new cluster at the repository), all from tools you already have.</p>
+<h3 id="argo-cds-vocabulary">Argo CD's vocabulary</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Meaning</th>
+<th>Remember</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Application</strong></td>
+<td>One mapping: this git path → that cluster and namespace</td>
+<td>Usually one per service</td>
+</tr>
+<tr>
+<td><strong>ApplicationSet</strong></td>
+<td>A template that generates Applications</td>
+<td>For example, one per directory found in the repo</td>
+</tr>
+<tr>
+<td><strong>Synced / OutOfSync</strong></td>
+<td>Does the cluster match git?</td>
+<td>Says nothing about whether it works</td>
+</tr>
+<tr>
+<td><strong>Healthy / Degraded</strong></td>
+<td>Are the objects working?</td>
+<td>Says nothing about whether it matches git</td>
+</tr>
+<tr>
+<td><strong>Sync</strong></td>
+<td>Apply the difference</td>
+<td>Manual, or <code>automated</code></td>
+</tr>
+<tr>
+<td><strong>Self-heal</strong></td>
+<td>Undo changes made directly in the cluster</td>
+<td><code>selfHeal: true</code></td>
+</tr>
+<tr>
+<td><strong>Prune</strong></td>
+<td>Delete things that were removed from git</td>
+<td><code>prune: true</code></td>
+</tr>
+<tr>
+<td><strong>Sync wave</strong></td>
+<td>Ordering: lower numbers first</td>
+<td>Operators, then namespaces, then services</td>
+</tr>
+</tbody>
+</table></div>
+<p>The one to internalise is that <strong>Synced and Healthy are independent</strong>. <code>Synced + Degraded</code> is a bad release, faithfully applied. <code>OutOfSync + Healthy</code> is a working system that git does not describe. This second one is dangerous, because the next sync will &quot;fix&quot; it.</p>
+<h3 id="what-a-typical-setup-looks-like">What a typical setup looks like</h3>
+<p>One root Application watches a directory of ApplicationSets (the &quot;app of apps&quot; pattern). The one for services scans for files:</p>
+<pre><code class="language-yaml"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">argoproj.io/v1alpha1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ApplicationSet</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">services</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">argocd</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">generators</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">git</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">repoURL</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">https://git.example.com/platform/deploy.git</span>
+<span class="w">        </span><span class="nt">revision</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">main</span>
+<span class="w">        </span><span class="nt">files</span><span class="p">:</span>
+<span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/*/app.yaml</span>
+<span class="w">  </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="s">'{{path.basename}}'</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">project</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">default</span>
+<span class="w">      </span><span class="nt">source</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">repoURL</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">https://git.example.com/platform/deploy.git</span>
+<span class="w">        </span><span class="nt">targetRevision</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">main</span>
+<span class="w">        </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">charts/service</span>
+<span class="w">        </span><span class="nt">helm</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">valueFiles</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">'/{{path}}/values.yaml'</span><span class="p p-Indicator">]</span>
+<span class="w">      </span><span class="nt">destination</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">server</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">https://kubernetes.default.svc</span>
+<span class="w">        </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="s">'{{path.basename}}'</span>
+<span class="w">      </span><span class="nt">syncPolicy</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">automated</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> prune</span><span class="p">:</span><span class="w"> </span><span class="nv">true</span><span class="p p-Indicator">,</span><span class="nt"> selfHeal</span><span class="p">:</span><span class="w"> </span><span class="nv">true</span><span class="w"> </span><span class="p p-Indicator">}</span>
+</code></pre>
+<p>So adding a service means adding a directory. Every service shares one Helm chart, and its <code>values.yaml</code> contains only what differs. That has a strong consequence: the shared chart's defaults are every service's behaviour. Fix a probe there and you fix everything. Break it and you break everything, so changes to it deserve the most careful review.</p>
+<p>Argo CD polls git every few minutes by default. A webhook, or a refresh request from the pipeline, removes the wait.</p>
+<h3 id="the-deploy-end-to-end">The deploy, end to end</h3>
+<ol>
+<li>You merge to the main branch. The pipeline builds and tests.</li>
+<li>It pushes an image tagged with the commit SHA to the registry.</li>
+<li>It edits <code>tag:</code> in the service's <code>values.yaml</code> in the deployment repository, commits and pushes. If somebody else pushed first, it rebases and retries.</li>
+<li>Argo CD sees the commit, renders the chart, finds that the Deployment's image differs, and applies it.</li>
+<li>Kubernetes performs a rolling update.</li>
+</ol>
+<p>The commit is the deployment, so <code>git log</code> on one values file is that service's complete release history:</p>
+<pre><code class="language-bash">git<span class="w"> </span>log<span class="w"> </span>--format<span class="o">=</span><span class="s1">'%h %ad %s'</span><span class="w"> </span>--date<span class="o">=</span>short<span class="w"> </span>--<span class="w"> </span>apps/shop-api/values.yaml
+</code></pre>
+<h2 id="5-drift-self-heal-and-when-they-fight-you">5. Drift, self-heal, and when they fight you</h2>
+<p><strong>Drift</strong> is any difference between what is written and what is running. Self-heal removes it automatically, which is wonderful until <em>you</em> are the drift.</p>
+<ul>
+<li><strong>The vanishing hotfix.</strong> An engineer changes an image directly with <code>kubectl</code> during an incident. It works. Moments later Argo CD puts the old one back. If you must fix by hand, pause automated sync first, and commit the same change at once.</li>
+<li><strong>Two owners of one field.</strong> A night job lowers a minimum replica count to save money. Git says 20. Any deploy after midnight re-applies 20, and the saving disappears. Neither system is broken. Both believe they own the same field.</li>
+</ul>
+<p>The general answer is that <strong>every field needs exactly one owner</strong>. When something other than git should own a field, tell Argo CD so:</p>
+<pre><code class="language-yaml"><span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">ignoreDifferences</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">autoscaling</span>
+<span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">HorizontalPodAutoscaler</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">shop-api</span>
+<span class="w">      </span><span class="nt">jsonPointers</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/spec/minReplicas</span><span class="w">            </span><span class="c1"># something else owns this</span>
+<span class="w">  </span><span class="nt">syncPolicy</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">syncOptions</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RespectIgnoreDifferences=true</span><span class="w">  </span><span class="c1"># do not touch it during a sync, either</span>
+</code></pre>
+<p>Both parts are needed. The first alone stops Argo CD from <em>starting</em> a sync because of that field. It does not stop the field being overwritten when a sync starts for another reason, such as a deploy.</p>
+<blockquote class="trap">
+<p><strong>Trap: prune is a delete button connected to your editor.</strong>
+With <code>prune: true</code>, removing a file from git deletes the object from production. That is usually what you want. But a bad rename, or a moved directory, is a deletion too. The annotation <code>argocd.argoproj.io/sync-options: Prune=false</code> protects an object, accepting the opposite problem: things you removed keep running.</p>
+</blockquote>
+<h2 id="6-rolling-bluegreen-canary">6. Rolling, blue/green, canary</h2>
+<p>All of these answer the question &quot;how do we limit the damage if this version is bad?&quot;</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>How</th>
+<th>Cost</th>
+<th>Bad version hurts</th>
+<th>Going back</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Recreate</strong></td>
+<td>Stop the old, start the new</td>
+<td>None</td>
+<td>Everyone, plus downtime</td>
+<td>Redeploy</td>
+</tr>
+<tr>
+<td><strong>Rolling</strong></td>
+<td>Replace a few pods at a time</td>
+<td>A little spare capacity</td>
+<td>A growing share, quickly everyone</td>
+<td>Roll again (minutes)</td>
+</tr>
+<tr>
+<td><strong>Blue/green</strong></td>
+<td>Run both in full, switch traffic at once</td>
+<td>Double, briefly</td>
+<td>Everyone, until you switch back</td>
+<td>Switch back (seconds)</td>
+</tr>
+<tr>
+<td><strong>Canary</strong></td>
+<td>Send 1% to the new one, watch, increase</td>
+<td>One extra pod plus routing and metrics</td>
+<td>About 1%</td>
+<td>Set to 0% (seconds)</td>
+</tr>
+</tbody>
+</table></div>
+<p>Rolling is the Kubernetes default. Note its limit: it stops only if new pods are <em>not Ready</em>. A version that boots fine and calculates prices wrongly will roll out to 100%.</p>
+<p>A canary only protects you if three things are true: it gets a <strong>small, real share of traffic</strong>, you <strong>compare its metrics</strong> with the stable version, and somebody (or something, such as Argo Rollouts or Flagger) <strong>acts</strong> on the comparison. A canary without metrics is just a slow rollout.</p>
+<blockquote class="trap">
+<p><strong>Trap: a canary is more than its HTTP traffic.</strong>
+Suppose the shop's canary pod gets no web requests but also contains a scheduler that polls the database for uploaded price files. It will pick up real work at full strength. Anything that <em>pulls</em> work (Kafka consumers, schedulers, pollers) ignores your traffic split. A canary of such a service needs those loops switched off.</p>
+</blockquote>
+<p>Two more ways a canary stops being one:</p>
+<ul>
+<li><strong>The name outlives the mechanism.</strong> The 1% split was configured in a load balancer, the load balancer was replaced, and the rule was not copied. A Deployment called <code>canary</code> still runs, receiving nothing. Check the routing, not the name.</li>
+<li><strong>The branch becomes a fork.</strong> A long-lived canary branch collects unmerged work and test hacks until it no longer predicts what production will do, which was its only purpose. Prefer one branch and a feature flag.</li>
+</ul>
+<h2 id="7-rollback">7. Rollback</h2>
+<p>A rollback is the fastest fix for a bad release, <em>if</em> you do it before you understand the bug. Restore service first; investigate afterwards.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>System</th>
+<th>Command</th>
+<th>Catch</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plain Kubernetes</td>
+<td><code>kubectl rollout undo deploy/X</code></td>
+<td>Only as far as the kept ReplicaSets (<code>revisionHistoryLimit</code>, default 10)</td>
+</tr>
+<tr>
+<td>GitOps</td>
+<td><code>git revert</code> the tag commit</td>
+<td>The real way: self-heal undoes the <code>kubectl</code> one</td>
+</tr>
+<tr>
+<td>A rollback pipeline</td>
+<td>&quot;Roll back service S to tag T&quot;</td>
+<td>Only as good as its way of finding T</td>
+</tr>
+</tbody>
+</table></div>
+<p>If you write a rollback pipeline, design it to <strong>check that the old image still exists in the registry, and refuse otherwise</strong>. Rolling back to an image that a cleanup policy removed turns a bad release into an outage.</p>
+<p>Take care over how it finds the previous version, too. A script that reads the diff of the <em>last commit</em> to the values file will fail, or do something odd, if that commit changed only a memory limit. Know your last good tag before you deploy, and pass it explicitly.</p>
+<h3 id="what-a-rollback-cannot-undo">What a rollback cannot undo</h3>
+<p>Code goes back. The world does not. Messages already published, emails already sent, money already moved and rows already written in a new format all stay. So before releasing, ask: <strong>if I roll back an hour from now, can the old code cope with what the new code wrote?</strong> If not, you have a one-way door, and it deserves a feature flag.</p>
+<h2 id="8-database-migrations-during-a-deploy">8. Database migrations during a deploy</h2>
+<p>During a rolling update, <strong>old and new code run at the same time against one database</strong>. After a rollback, old code runs against the new schema. So each schema change must work with both versions. The technique is called <strong>expand and contract</strong>:</p>
+<ol>
+<li><strong>Expand.</strong> Add the new column or table, nullable or with a default. Old code ignores it.</li>
+<li><strong>Write both.</strong> Deploy code that writes old and new, and reads old.</li>
+<li><strong>Backfill</strong> existing rows, in small batches.</li>
+<li><strong>Switch reads</strong> to the new column, behind a flag if you can.</li>
+<li><strong>Contract.</strong> Once nothing uses the old column, and you no longer need to roll back past step 4, drop it.</li>
+</ol>
+<p>Renaming a column in one step is the classic mistake. There is no moment at which both versions work.</p>
+<p>Use a migration tool such as Flyway or Liquibase. The alternative is a folder of SQL files with a comment saying &quot;run BEFORE deploying&quot;, and nothing that enforces the comment. A tool records which scripts ran in each environment, and that record is the valuable part. It is the same idea as the rest of this lesson: write down the state.</p>
+<h2 id="9-where-it-bites">9. Where it bites</h2>
+<h3 id="worked-example-a-the-deploy-button-wired-to-nothing">Worked example A: the deploy button wired to nothing</h3>
+<p><strong>Symptom:</strong> the shop fixes a bug in its nightly sitemap job. The deploy step fails with <code>cluster &quot;prod-1&quot; not found</code>.</p>
+<ol>
+<li>The job had moved to a new cluster, where Argo CD applies it from the deployment repository.</li>
+<li>The old repository, its manifests and its &quot;Deploy jobs&quot; button were all still there, aimed at the old cluster.</li>
+<li>The old cluster was gone, so the step failed loudly. <strong>That was lucky.</strong> Had it still been up, the step would have turned green, and the fix would have gone to a cluster nobody used.</li>
+</ol>
+<p>Two things made it worse. The same settings now existed in two places with different values, so a reader who found the wrong one first would believe a setting that was not live. And the new cluster had been given the <em>same name</em> as the old one, so the error did not say which was meant.</p>
+<blockquote class="rule">
+<p><strong>Rule: decommission the path, not just the target.</strong>
+When you move a system, the old pipeline is part of it. Delete its deploy steps, or make them fail with a sentence that says where to go.</p>
+</blockquote>
+<h3 id="worked-example-b-the-version-mismatch-that-was-not-one">Worked example B: the version mismatch that was not one</h3>
+<p>During an incident, the images in one namespace look inconsistent: most pods run <code>7be0142</code>, but the PDF service runs <code>c81d9f3</code>. It looks like a half-finished deploy. It is not: the PDF service is built from a <strong>different repository</strong>. Tags from two repositories cannot be compared.</p>
+<p>The opposite case matters more. Suppose one codebase is deployed as six services (<code>checkout</code>, <code>checkout-readonly</code>, <code>jobs</code> and so on), each released separately. Several versions of that code can be live at once. That can be deliberate and safe, but it means &quot;is the fix deployed?&quot; has six answers, and services that share a table or a Kafka message must tolerate several versions of each other. The better question is &quot;<strong>which deployments contain commit X?</strong>&quot;:</p>
+<pre><code class="language-bash">git<span class="w"> </span>merge-base<span class="w"> </span>--is-ancestor<span class="w"> </span>&lt;commit&gt;<span class="w"> </span>&lt;running-tag&gt;<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">echo</span><span class="w"> </span><span class="s2">"contains it"</span>
+</code></pre>
+<h3 id="worked-example-c-the-half-that-was-not-redeployed">Worked example C: the half that was not redeployed</h3>
+<p>A downstream address changes. The fix is deployed, and most calls succeed, but a background worker keeps failing. The worker turns out not to be in the cluster at all: it runs on a virtual machine set up long ago, on an old build with the old address. It was in nobody's picture of &quot;where this service runs&quot;.</p>
+<p>Argo CD cannot show drift in something it does not know about. Every VM, cron host and laptop that runs production code must either be in the deployment system or be turned off.</p>
+<h2 id="10-environments-and-configuration-drift">10. Environments and configuration drift</h2>
+<p>An <strong>environment</strong> is a full copy of the system for a purpose: development, staging, production. Its value depends on how closely it resembles production. Each difference is a class of bug that staging cannot catch.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Keep the same</th>
+<th>Let differ</th>
+<th>Be suspicious of</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The image (same tag)</td>
+<td>Hostnames, credentials</td>
+<td>&quot;Only in staging&quot; code paths</td>
+</tr>
+<tr>
+<td>The manifests (same chart)</td>
+<td>Replica counts, instance sizes</td>
+<td>Separate branches per environment</td>
+</tr>
+<tr>
+<td>Dependency versions</td>
+<td>Data</td>
+<td>Settings changed by hand</td>
+</tr>
+</tbody>
+</table></div>
+<p>Batch jobs often have no staging at all, so the first place they run is production. For a job that reads, that is tolerable. For one that moves money, it is the reason to build a dry-run mode.</p>
+<p>The cheapest safety net is a set of checks before merge: render the charts, validate them against the Kubernetes schemas, and apply house rules such as &quot;no secrets in git&quot;. If those checks are too slow for automated tag bumps, you can exempt them, but do it responsibly: narrowly (exactly those paths), visibly, and with the reason written next to the exemption.</p>
+<h2 id="11-practice">11. Practice</h2>
+<p><strong>Q1.</strong> You run <code>kubectl set image</code> to fix production at 11 p.m. It works. At 11:04 the bug is back. What happened, and what should you have done?</p>
+<details><summary>Answer</summary>
+<p>Self-heal saw that the cluster no longer matched git, and restored git's version. The fix belongs in the values file: commit the new tag, then trigger a refresh so you need not wait for the poll. If you need the manual change first, pause automated sync on that Application, and write down that you did.</p>
+</details>
+<p><strong>Q2.</strong> Argo CD shows <code>Synced</code> and <code>Healthy</code>. Customers report that yesterday's fix is not working. List three explanations consistent with both.</p>
+<details><summary>Answer</summary>
+<p>(a) The tag in git was never updated, so the cluster faithfully runs the old version. (b) The tag was updated for some deployments of that codebase and not for the one serving these customers. (c) The fix is running but is wrong, or the code path also runs somewhere Argo CD does not manage, such as a VM. Check the running image first; it settles (a) and (b) in one command.</p>
+</details>
+<p><strong>Q3.</strong> You want to rename the column <code>price</code> to <code>list_price</code> in a busy table, with no downtime. How many deploys does it take?</p>
+<details><summary>Answer</summary>
+<p>At least three, plus two schema changes. Add the new nullable column. Deploy 1: write both, read old. Backfill. Deploy 2: read new, still write both, so that you can roll back. Deploy 3: stop writing the old one. When you are sure, drop it. Trying to do it in one means that old pods break for the length of the rolling update, and a rollback breaks everything.</p>
+</details>
+<p><strong>Q4.</strong> A teammate deletes a service's directory from the GitOps repository to &quot;clean up&quot;, thinking it was unused. What happens, and how do you recover?</p>
+<details><summary>Answer</summary>
+<p>The ApplicationSet no longer finds its <code>app.yaml</code>, so it removes the Application, and by default the production objects are deleted with it. <code>git revert</code> recreates them, usually within minutes. But a load-balanced Service may get a new IP unless it was pinned, and a persistent volume may be gone, depending on its reclaim policy. Git restores desired state, not data.</p>
+</details>
+<h2 id="12-cheat-sheet">12. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>You want to…</th>
+<th>Do this</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Know what is running</td>
+<td><code>kubectl get deploy X -o jsonpath='{.spec.template.spec.containers[*].image}'</code>, then <code>git show &lt;tag&gt;</code></td>
+</tr>
+<tr>
+<td>Know if a commit is deployed</td>
+<td><code>git merge-base --is-ancestor &lt;commit&gt; &lt;tag&gt; &amp;&amp; echo yes</code></td>
+</tr>
+<tr>
+<td>See a service's release history</td>
+<td><code>git log -- apps/&lt;service&gt;/values.yaml</code> in the deployment repo</td>
+</tr>
+<tr>
+<td>Deploy</td>
+<td>Let the pipeline commit the tag; check with <code>kubectl rollout status</code></td>
+</tr>
+<tr>
+<td>Roll back</td>
+<td><code>git revert</code> the tag commit, or a pipeline with an explicit target tag</td>
+</tr>
+<tr>
+<td>Change a setting</td>
+<td>Edit git, not the cluster</td>
+</tr>
+<tr>
+<td>Let something else own a field</td>
+<td><code>ignoreDifferences</code> <strong>and</strong> <code>RespectIgnoreDifferences=true</code></td>
+</tr>
+<tr>
+<td>Change a schema</td>
+<td>Expand, write both, backfill, switch, contract</td>
+</tr>
+<tr>
+<td>Retire a system</td>
+<td>Remove its pipeline too</td>
+</tr>
+</tbody>
+</table></div>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Argo CD says</th>
+<th>It means</th>
+<th>Look at</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Synced + Healthy</td>
+<td>Git is applied, and pods are Ready</td>
+<td>Not proof that the feature works</td>
+</tr>
+<tr>
+<td>Synced + Degraded</td>
+<td>A bad version, correctly applied</td>
+<td>Pod events and logs; roll back</td>
+</tr>
+<tr>
+<td>OutOfSync + Healthy</td>
+<td>Someone changed the cluster, or sync is paused</td>
+<td>The diff, before you press Sync</td>
+</tr>
+<tr>
+<td>OutOfSync + Degraded</td>
+<td>Often a sync that failed half way</td>
+<td>The sync error message</td>
+</tr>
+</tbody>
+</table></div>
+<p>The thread to carry forward: whatever the topic, ask where the desired state is written down, and who makes it true.</p>
+</article><div class="pn"><a href="05-config-secrets.html"><small>Previous</small>Configuration and secrets</a><a class="nx" href="07-relational-databases.html"><small>Next</small>Relational databases in production (MySQL)</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-a-deploy-changes-a-record-not-a-machine">1. The one idea: a deploy changes a record, not a machine</a></li><li><a href="#2-artifacts-images-tags-and-registries">2. Artifacts, images, tags and registries</a></li><li><a href="#3-push-based-deploys">3. Push-based deploys</a></li><li><a href="#4-gitops-the-cluster-pulls">4. GitOps: the cluster pulls</a></li><li><a href="#5-drift-self-heal-and-when-they-fight-you">5. Drift, self-heal, and when they fight you</a></li><li><a href="#6-rolling-bluegreen-canary">6. Rolling, blue/green, canary</a></li><li><a href="#7-rollback">7. Rollback</a></li><li><a href="#8-database-migrations-during-a-deploy">8. Database migrations during a deploy</a></li><li><a href="#9-where-it-bites">9. Where it bites</a></li><li><a href="#10-environments-and-configuration-drift">10. Environments and configuration drift</a></li><li><a href="#11-practice">11. Practice</a></li><li><a href="#12-cheat-sheet">12. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

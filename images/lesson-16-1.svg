@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 248.0" role="img" aria-label="A migration moves code, state and addresses; code is easy, state is hard, addresses are invisible"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="248.0" fill="#F2F4F6"/>
+        <defs><marker id="mk161" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="16" class="svg-title svg-accent">THREE THINGS MOVE, AT THREE DIFFICULTIES</text>
+        <rect x="0" y="34" width="280" height="92" rx="9" class="fill-surface"/><rect x="0" y="34" width="280" height="92" rx="9" class="stroke-line"/>
+        <text x="10" y="56" class="svg-label svg-ink">CODE</text>
+        <text x="10" y="73" class="svg-label svg-muted">images, manifests, config files</text>
+        <text x="10" y="90" class="svg-label svg-accent">you have a list of these</text>
+        <text x="10" y="107" class="svg-label svg-accent">wrong? it crashes: loud</text>
+        <rect x="310" y="34" width="280" height="92" rx="9" class="fill-surface"/><rect x="310" y="34" width="280" height="92" rx="9" class="stroke-line"/>
+        <text x="320" y="56" class="svg-label svg-ink">STATE</text>
+        <text x="320" y="73" class="svg-label svg-muted">databases, offsets, caches, disks</text>
+        <text x="320" y="90" class="svg-label svg-warn">it changes while you copy it</text>
+        <text x="320" y="107" class="svg-label svg-warn">wrong? data diverges: slow</text>
+        <rect x="620" y="34" width="280" height="92" rx="9" class="fill-sunken"/><rect x="620" y="34" width="280" height="92" rx="9" class="stroke-accent"/>
+        <text x="630" y="56" class="svg-label svg-ink">ADDRESSES</text>
+        <text x="630" y="73" class="svg-label svg-muted">DNS, IPs, hosts files, allow-lists</text>
+        <text x="630" y="90" class="svg-label svg-danger">nobody has the full list</text>
+        <text x="630" y="107" class="svg-label svg-danger">wrong? it still half works: silent</text>
+        <text x="0" y="160" class="svg-label svg-ink">Plans spend their effort left to right.</text>
+        <text x="0" y="182" class="svg-label svg-ink">Incidents arrive right to left.</text>
+        <text x="0" y="212" class="svg-label svg-muted">Most migration failures are in the last two boxes.</text>
+      </svg>

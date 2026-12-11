@@ -1,0 +1,465 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Relational databases in production (MySQL) · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html" aria-current=page><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 07 of 16 · about 20 min</p><h1 id="relational-databases-in-production-mysql">Relational databases in production (MySQL)</h1>
+<p>The same row lives in many copies: sorted differently in each index, frozen in each snapshot, and slightly behind on every replica. <strong>Slow queries come from reading a copy in the wrong order; wrong answers come from reading a copy that is behind.</strong> This lesson covers indexes, transactions, replication, connection pools, migrations and change data capture, then works through five failures.</p>
+<p>All the examples use an invented online shop. Names and numbers are illustrative.</p>
+<h2 id="1-the-one-idea-ordered-copies-kept-in-step">1. The one idea: ordered copies, kept in step</h2>
+<p>You write SQL and perhaps use an ORM. You have not had to explain why a query got slow, why a pool ran dry, or why a row you just inserted was not there. Nothing else is assumed.</p>
+<p>A database feels like one box holding one table. In production, the same row exists in many places at once: in the table itself, in every index on that table, in memory pages not yet on disk, in the redo log, in old versions kept for running transactions, in the binary log, on one or more replicas, and often in an analytics warehouse. <strong>Almost everything in this lesson is about two questions: in what order is this copy sorted, and how far behind is it?</strong></p>
+<p>An index is a copy in a different order, always exactly in step. A snapshot is a copy from a fixed moment. A replica is a whole-server copy, a little behind. A change-data-capture (CDC) feed is a copy further behind still. Performance problems usually come from reading a copy in the wrong order. Correctness problems usually come from reading a copy that is behind without realising it.</p>
+<figure><img src="../images/lesson-07-1.svg" alt="One application write goes to the primary, then through the binlog to a replica and a warehouse" /><figcaption>The dividing line is the edge of the primary. Inside it, a commit updates every copy together. Outside it, every copy is late by some amount.</figcaption></figure>
+<blockquote class="rule">
+<p><strong>Rule: ask two things of every read.</strong>
+Which copy am I reading, and <em>how stale may it be</em> before the answer is wrong? If you cannot answer the first question from the code, find out before you ship.</p>
+</blockquote>
+<h2 id="2-indexes-a-sorted-copy-of-part-of-the-table">2. Indexes: a sorted copy of part of the table</h2>
+<p>InnoDB, MySQL's default storage engine, stores every table as a <strong>B-tree sorted by primary key</strong>: the clustered index. The leaf pages <em>are</em> the rows. A B-tree is a shallow, wide tree of 16 KB pages. Because each inner page holds hundreds of keys, a table with tens of millions of rows is only three or four levels deep. Finding a row by primary key means reading three or four pages, and the upper ones are almost always in memory.</p>
+<p>A <strong>secondary index</strong> is another B-tree, sorted by the columns you listed, whose leaves hold those columns <em>plus the primary key</em>. Using one normally takes two steps: walk the secondary tree to get primary keys, then walk the clustered tree once per match to get the full row. That second step is why an index that matches 30% of a table is often slower than a full scan, and why the optimiser may ignore it.</p>
+<h3 id="an-example-and-what-explain-says-about-it">An example, and what EXPLAIN says about it</h3>
+<p>The shop keeps past and future prices in one table of about two million rows:</p>
+<pre><code class="language-sql"><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">prices</span><span class="w"> </span><span class="p">(</span>
+<span class="w">  </span><span class="n">id</span><span class="w">         </span><span class="nb">BIGINT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="n">AUTO_INCREMENT</span><span class="w"> </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="p">,</span>
+<span class="w">  </span><span class="n">product_id</span><span class="w"> </span><span class="nb">BIGINT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">  </span><span class="n">start_date</span><span class="w"> </span><span class="n">DATETIME</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">  </span><span class="n">end_date</span><span class="w">   </span><span class="n">DATETIME</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">  </span><span class="n">type_id</span><span class="w">    </span><span class="nb">INT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">  </span><span class="n">amount</span><span class="w">     </span><span class="nb">DECIMAL</span><span class="p">(</span><span class="mi">10</span><span class="p">,</span><span class="mi">2</span><span class="p">)</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">  </span><span class="k">KEY</span><span class="w"> </span><span class="n">ix_product_dates</span><span class="w"> </span><span class="p">(</span><span class="n">product_id</span><span class="p">,</span><span class="w"> </span><span class="n">start_date</span><span class="p">,</span><span class="w"> </span><span class="n">end_date</span><span class="p">,</span><span class="w"> </span><span class="n">type_id</span><span class="p">),</span>
+<span class="w">  </span><span class="k">KEY</span><span class="w"> </span><span class="n">ix_end_date</span><span class="w"> </span><span class="p">(</span><span class="n">end_date</span><span class="p">)</span>
+<span class="p">);</span>
+</code></pre>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Query (shortened)</th>
+<th>type</th>
+<th>key</th>
+<th>rows</th>
+<th>Extra</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SELECT id, end_date … WHERE product_id = 1 AND start_date &lt;= …</code></td>
+<td>range</td>
+<td><code>ix_product_dates</code></td>
+<td>3</td>
+<td>Using where; <strong>Using index</strong> (covering)</td>
+</tr>
+<tr>
+<td><code>SELECT id, amount …</code> with the same filter</td>
+<td>range</td>
+<td><code>ix_product_dates</code></td>
+<td>3</td>
+<td>Using index condition</td>
+</tr>
+<tr>
+<td><code>SELECT id … WHERE end_date = … AND type_id = 2</code></td>
+<td>ref</td>
+<td><code>ix_end_date</code></td>
+<td>10</td>
+<td>Using where</td>
+</tr>
+<tr>
+<td><code>SELECT id … WHERE product_id + 0 = 1</code></td>
+<td>index</td>
+<td><code>ix_product_dates</code></td>
+<td>2,000,000</td>
+<td>Using where; Using index</td>
+</tr>
+</tbody>
+</table></div>
+<p>Four lessons in four rows:</p>
+<ul>
+<li><strong>Covering index (row 1).</strong> Every column the query needs is in the index, including <code>id</code>, because each secondary index silently carries the primary key. &quot;Using index&quot; means the table itself was never touched. Asking for one more column, <code>amount</code>, loses that (row 2).</li>
+<li><strong>Left-prefix rule (row 3).</strong> The composite index is sorted by product first. It is like a phone book sorted by surname: useless for finding everyone called &quot;Maria&quot;. A query that does not start with <code>product_id</code> cannot seek in it, so MySQL chose the single-column index instead.</li>
+<li><strong>Wrapping a column kills the seek (row 4).</strong> <code>product_id + 0</code>, <code>DATE(created_at)</code>, or comparing a string column to a number all hide the sorted value. MySQL reads the whole index: two million entries instead of 3. The result is the same, so no test catches it.</li>
+<li><strong>&quot;Using index&quot; is not a verdict by itself.</strong> Row 4 says it too. Read <code>type</code> and <code>rows</code> first.</li>
+</ul>
+<h3 id="reading-explain-in-order">Reading EXPLAIN in order</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Column</th>
+<th>Good</th>
+<th>Bad</th>
+<th>What it tells you</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>type</code></td>
+<td><code>const</code>, <code>eq_ref</code>, <code>ref</code>, <code>range</code></td>
+<td><code>index</code> (whole index), <code>ALL</code> (whole table)</td>
+<td>How MySQL gets to the rows</td>
+</tr>
+<tr>
+<td><code>key</code> / <code>key_len</code></td>
+<td>The index you expected, most of its bytes</td>
+<td><code>NULL</code></td>
+<td>Which index, and how much of it was used. Row 1 shows 13 bytes: 8 for a bigint plus 5 for a datetime, so two of the four columns. Nullable columns add a byte each</td>
+</tr>
+<tr>
+<td><code>rows</code></td>
+<td>Close to what you return</td>
+<td>Thousands of times more</td>
+<td>An estimate from sampled statistics, not a count</td>
+</tr>
+<tr>
+<td><code>Extra</code></td>
+<td>Using index</td>
+<td>Using filesort, Using temporary</td>
+<td>Whether it must sort or build a temporary table</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="designing-a-composite-index">Designing a composite index</h3>
+<p>Put the <strong>equality columns first, then one range or sort column, then any extra columns</strong> you want covered. Once the index meets a range (<code>start_date &lt;= …</code>), columns after it can no longer narrow the seek, though they can still be checked inside the index.</p>
+<p>An index also costs something: every insert must update each B-tree, and every index takes memory away from caching rows. Watch for an index whose <strong>cardinality</strong> (number of distinct values) is tiny. If a column holds the same value in every row, its index can never narrow a search, but every write pays for it.</p>
+<blockquote class="trap">
+<p><strong>Trap: a name is not a constraint.</strong>
+An index called <code>prices_unique</code> sounds like a guarantee. If <code>information_schema.STATISTICS</code> reports <code>NON_UNIQUE = 1</code>, the database will happily store duplicates. If the business rule is &quot;only one&quot;, only a real <code>UNIQUE</code> key enforces it. Check the schema, not the name.</p>
+</blockquote>
+<h2 id="3-transactions-isolation-and-locks">3. Transactions, isolation and locks</h2>
+<p>A transaction groups statements so they succeed or fail together. <strong>ACID</strong> is four separate promises, made by four separate mechanisms:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Promise</th>
+<th>Meaning</th>
+<th>How InnoDB does it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Atomicity</td>
+<td>All or nothing</td>
+<td>Undo log: enough to reverse each change on rollback</td>
+</tr>
+<tr>
+<td>Consistency</td>
+<td>Constraints hold at commit</td>
+<td>Unique and foreign keys, checked by the engine. Business rules are your job</td>
+</tr>
+<tr>
+<td>Isolation</td>
+<td>Concurrent transactions do not see each other half-done</td>
+<td>Multi-version reads (MVCC) plus row locks</td>
+</tr>
+<tr>
+<td>Durability</td>
+<td>Committed means it survives a crash</td>
+<td>Redo log flushed to disk at commit (<code>innodb_flush_log_at_trx_commit=1</code>); changed pages are written later</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="mvcc-readers-do-not-block-writers">MVCC: readers do not block writers</h3>
+<p>When a row changes, InnoDB keeps the previous version in the undo log. A plain <code>SELECT</code> takes a <strong>read view</strong>, roughly a list of which transactions had committed, and walks back through versions until it finds one it is allowed to see. So a long report and a busy writer never wait for each other. The cost is that old versions cannot be purged while any transaction might need them. One connection left idle inside an open transaction for hours can slow every query on a busy table.</p>
+<h3 id="isolation-levels-when-is-the-snapshot-taken">Isolation levels: when is the snapshot taken?</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Level</th>
+<th>Snapshot taken</th>
+<th>You can still see</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>READ UNCOMMITTED</td>
+<td>Never</td>
+<td>Other people's uncommitted work. Do not use</td>
+</tr>
+<tr>
+<td>READ COMMITTED</td>
+<td>At <em>each statement</em></td>
+<td>Two identical reads giving different answers</td>
+</tr>
+<tr>
+<td><strong>REPEATABLE READ</strong> (MySQL default)</td>
+<td>At the <em>first read</em> in the transaction</td>
+<td>A stable world, but possibly an old one. Writes still see the latest rows</td>
+</tr>
+<tr>
+<td>SERIALIZABLE</td>
+<td>Reads take shared locks</td>
+<td>Nothing odd, but lots of waiting</td>
+</tr>
+</tbody>
+</table></div>
+<p>A default is only a default. The server configuration or a framework annotation may override it, and many teams choose READ COMMITTED: it takes fewer gap locks and so deadlocks less, at the price of non-repeatable reads. Never reason from the textbook. Ask the server: <code>SELECT @@transaction_isolation</code>.</p>
+<p>A subtle REPEATABLE READ trap: code that loops &quot;read row, sleep, read again until it appears&quot; <em>inside one transaction</em> will loop forever. The snapshot was fixed at the first read. Retry loops must start a new transaction each time.</p>
+<h3 id="locks-and-the-lost-update">Locks, and the lost update</h3>
+<p>MVCC covers reads. Writers take exclusive row locks and hold them until commit. The classic bug is read-modify-write:</p>
+<pre><code class="language-sql"><span class="c1">-- two requests run this at once; the gift card starts at 100</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">gift_cards</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">7</span><span class="p">;</span><span class="w">         </span><span class="c1">-- both see 100</span>
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">gift_cards</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">70</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">7</span><span class="p">;</span><span class="w">     </span><span class="c1">-- both write 70; one purchase is lost</span>
+</code></pre>
+<p>There are three correct fixes:</p>
+<ul>
+<li><strong>Atomic update:</strong> <code>UPDATE gift_cards SET balance = balance - 30 WHERE id = 7 AND balance &gt;= 30</code>, then check that one row changed. Shortest, and usually best.</li>
+<li><strong>Pessimistic lock:</strong> <code>SELECT … FOR UPDATE</code> inside a transaction. Others wait. Most ORMs offer it as a lock mode.</li>
+<li><strong>Optimistic compare-and-set:</strong> put the state you read into the <code>WHERE</code> clause: <code>UPDATE jobs SET owner = 'worker-3', version = 8 WHERE id = 91 AND version = 7</code>. You own the job only if exactly one row changed. No lock server is needed.</li>
+</ul>
+<p>A <strong>deadlock</strong> is two transactions each holding a lock the other wants. InnoDB detects the cycle, rolls one back and returns error 1213. This is normal under concurrency, not a server fault. Keep transactions short, lock rows in a consistent order (lowest id first), and retry the whole transaction. An <code>UPDATE</code> whose <code>WHERE</code> has no index makes deadlocks much more frequent, because it locks the rows it <em>examines</em>, not only those it changes.</p>
+<p>A nastier relative: opening a <em>second</em> transaction (Spring's <code>REQUIRES_NEW</code>) while the first holds a lock on the same row. The outer one waits in application code for the inner, and the inner waits in the database for the outer. The engine sees only one waiter, so it cannot detect the cycle. It waits for <code>innodb_lock_wait_timeout</code>, 50 seconds by default.</p>
+<blockquote class="rule">
+<p><strong>Rule: no network calls inside a transaction.</strong>
+Row locks and a pooled connection are held until commit. An HTTP call in the middle means a slow third party now holds your rows locked. Call first, or commit first.</p>
+</blockquote>
+<h2 id="4-replication-and-the-lag-you-must-design-for">4. Replication and the lag you must design for</h2>
+<p>The primary records each committed change in the <strong>binary log</strong> (binlog). With <code>binlog_format=ROW</code> it stores the row images rather than the SQL. A replica's IO thread copies the binlog to a local relay log, and its SQL threads replay it. With <strong>GTIDs</strong> enabled, each transaction has an identifier, <code>server_uuid:sequence</code>, so a replica can say precisely which transactions it has applied.</p>
+<p>By default this is <strong>asynchronous</strong>: the primary reports success without waiting. That buys speed and costs two things. If the primary dies, the last moments of commits may be lost. And every replica is always some distance behind. Semi-synchronous replication waits until a replica has <em>received</em> the change, which protects against loss but still not against reading too early.</p>
+<p>What makes lag grow: one huge <code>UPDATE</code> or <code>DELETE</code> (which replays as one huge transaction), an <code>ALTER TABLE</code>, a long query on the replica competing for IO, a table without a primary key, or a replica with less hardware than its primary. <code>Seconds_Behind_Source</code> is a rough guide: it can read 0 when the network thread is stuck, and is NULL when replication is broken. A heartbeat row written every second on the primary and read on the replica is more honest.</p>
+<h3 id="read-your-writes">Read-your-writes</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Technique</th>
+<th>How</th>
+<th>Cost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Read from the primary</td>
+<td>Route the read that follows a write to the primary</td>
+<td>Simple and correct; adds primary load</td>
+</tr>
+<tr>
+<td>Sticky window</td>
+<td>After a user writes, send that user to the primary for N seconds</td>
+<td>Fails when lag exceeds N</td>
+</tr>
+<tr>
+<td>Carry the data</td>
+<td>Put the row's contents in the message or response, so nobody needs to read it back</td>
+<td>Bigger payloads</td>
+</tr>
+<tr>
+<td>Wait for GTID</td>
+<td><code>WAIT_FOR_EXECUTED_GTID_SET(gtid, timeout)</code> on the replica</td>
+<td>Exact, but plumbing is needed</td>
+</tr>
+<tr>
+<td>Retry with backoff</td>
+<td>Treat &quot;not found&quot; as &quot;not yet&quot; a bounded number of times</td>
+<td>Cannot tell lag from a genuine miss; must fail loudly at the end</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="what-a-typical-setup-looks-like-routing-reads">What a typical setup looks like: routing reads</h3>
+<p>Some teams put a proxy (ProxySQL, for example) in front of the servers. Others route inside the application. In Spring, the usual tool is <code>AbstractRoutingDataSource</code> over two pools:</p>
+<pre><code class="language-java"><span class="nd">@Override</span>
+<span class="kd">protected</span><span class="w"> </span><span class="n">Object</span><span class="w"> </span><span class="nf">determineCurrentLookupKey</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">TransactionSynchronizationManager</span><span class="p">.</span><span class="na">isCurrentTransactionReadOnly</span><span class="p">()</span>
+<span class="w">        </span><span class="o">?</span><span class="w"> </span><span class="s">"replica"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="s">"primary"</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<p>A method marked <code>@Transactional(readOnly = true)</code> reads from the replica; everything else goes to the primary. Four traps come with the pattern:</p>
+<ul>
+<li><strong>The connection may be chosen too early.</strong> A transaction manager can borrow a connection <em>before</em> the read-only flag is visible, so everything goes to the primary. Wrapping the router in a <code>LazyConnectionDataSourceProxy</code> delays the choice until the first statement.</li>
+<li><strong>Self-calls skip the annotation.</strong> Spring applies <code>@Transactional</code> through a proxy. A method calling another method on the same object bypasses it.</li>
+<li><strong>&quot;Primary&quot; means &quot;whatever the URL says&quot;.</strong> A pool <em>named</em> primary whose URL points at a replica reads a replica. When in doubt, ask: <code>SELECT @@hostname, @@read_only</code>.</li>
+<li><strong>Hand-made <code>ThreadLocal</code> switches leak.</strong> If the choice is stored per thread and not cleared in a <code>finally</code>, the next request on that pooled thread inherits it.</li>
+</ul>
+<h2 id="5-connection-pools-small-is-fast">5. Connection pools: small is fast</h2>
+<p>Opening a MySQL connection costs several round trips plus authentication, and each one holds memory and a thread on the server. So applications keep a <strong>pool</strong>: borrow, run, return. Three numbers define it: the maximum size, how long a borrower waits when all are out, and how long an idle or old connection lives.</p>
+<p>Size it from <strong>Little's law</strong>: connections in use = requests per second × seconds each holds a connection. At 200 requests/s and 10 ms each, that is 2. At 200 requests/s and 250 ms, it is 50. Note what that implies: <strong>pool exhaustion is nearly always a symptom of something slow</strong>, not of a pool that is too small. Raising the limit moves the queue from your app, where you can see it, to the database, where it hurts everyone. HikariCP's documentation suggests starting near <code>cores × 2 + effective disks</code> on the <em>database</em>, shared by all clients: often a few dozen connections in total.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>HikariCP setting</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>maximumPoolSize</code></td>
+<td>10</td>
+<td>Upper limit per process</td>
+</tr>
+<tr>
+<td><code>connectionTimeout</code></td>
+<td>30 s</td>
+<td>How long a borrower waits. Set it well below your HTTP timeout</td>
+</tr>
+<tr>
+<td><code>maxLifetime</code></td>
+<td>30 min</td>
+<td>Retire a connection at this age. Must be less than the server's <code>wait_timeout</code></td>
+</tr>
+<tr>
+<td><code>idleTimeout</code> / <code>minimumIdle</code></td>
+<td>10 min / same as max</td>
+<td>How far the pool shrinks when quiet</td>
+</tr>
+<tr>
+<td><code>leakDetectionThreshold</code></td>
+<td>off</td>
+<td>Logs a stack trace when a connection is held too long</td>
+</tr>
+</tbody>
+</table></div>
+<p>Other pools use other names and other defaults, so read the manual for the one you have. The older c3p0, for instance, calls the wait <code>checkoutTimeout</code>, and its default of <strong>0 means wait forever</strong>. If that pool runs dry, request threads hang instead of failing. Three things to check in any pool: the wait is finite, dead connections are tested before a user finds them, and the limit you edit is the one the process actually reads, not a property that nothing uses.</p>
+<p><strong>The total that matters is fleet-wide.</strong> Multiply pool size by processes by pods, across <em>every</em> service, and compare it with the server's <code>max_connections</code>. Autoscaling multiplies the total for you, at the worst possible moment.</p>
+<blockquote class="trap">
+<p><strong>Trap: round-trip time is a multiplier.</strong>
+Move an application to another region from its database and each round trip might go from 0.5 ms to 5 ms. A request making 100 small queries now waits 500 ms instead of 50, and holds its connection ten times longer. Nothing about the queries changed, yet the pool runs out.</p>
+</blockquote>
+<h2 id="6-changing-big-tables-and-streaming-changes-out">6. Changing big tables, and streaming changes out</h2>
+<h3 id="schema-migrations">Schema migrations</h3>
+<p><code>ALTER TABLE</code> on a large table can be instant or can rewrite everything. Always state the algorithm, so MySQL refuses instead of quietly picking a slower one:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Algorithm</th>
+<th>What happens</th>
+<th>Typical uses</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>INSTANT</code> (8.0.12+)</td>
+<td>Metadata only, milliseconds</td>
+<td>Adding a column</td>
+</tr>
+<tr>
+<td><code>INPLACE, LOCK=NONE</code></td>
+<td>Reads and writes continue, but it may rebuild the table: time and temporary disk proportional to size</td>
+<td>Adding an index</td>
+</tr>
+<tr>
+<td><code>COPY</code></td>
+<td>Full copy; writes blocked</td>
+<td>Changing a column's type</td>
+</tr>
+<tr>
+<td><code>gh-ost</code> / <code>pt-online-schema-change</code></td>
+<td>Builds a shadow table, keeps it in sync, swaps names</td>
+<td>Big tables where you want throttling and a pause button</td>
+</tr>
+</tbody>
+</table></div>
+<p>All of them need a brief exclusive <strong>metadata lock</strong>. If some long transaction is using the table, the <code>ALTER</code> queues behind it, <em>and every new query queues behind the <code>ALTER</code></em>. A harmless change becomes a full outage. A careful migration looks like this:</p>
+<pre><code class="language-sql"><span class="k">SET</span><span class="w"> </span><span class="k">SESSION</span><span class="w"> </span><span class="n">lock_wait_timeout</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">5</span><span class="p">;</span><span class="w">   </span><span class="c1">-- give up rather than block everyone</span>
+<span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="k">ADD</span><span class="w"> </span><span class="k">COLUMN</span><span class="w"> </span><span class="n">retry_count</span><span class="w"> </span><span class="nb">INT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">DEFAULT</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span>
+<span class="w">  </span><span class="n">ALGORITHM</span><span class="o">=</span><span class="n">INSTANT</span><span class="p">;</span><span class="w">                 </span><span class="c1">-- error out rather than rebuild</span>
+</code></pre>
+<p>Deploy in <strong>expand → migrate → contract</strong> order: add the new column (old code ignores it), ship code that writes both, backfill in small batches, switch reads, and only then drop the old one. Batch any backfill by primary key (1,000 rows, commit, pause), or the replicas will fall behind.</p>
+<h3 id="change-data-capture-from-the-binlog">Change data capture from the binlog</h3>
+<p>If the binlog can feed a replica, it can feed anything. A CDC tool such as Debezium connects pretending to be a replica, takes an initial <strong>snapshot</strong>, then follows the binlog from that position, emitting every insert, update and delete. It is better than polling <code>updated_at</code>, because it sees deletes and intermediate states and puts almost no load on the tables. What you need to run it:</p>
+<ul>
+<li><code>binlog_format=ROW</code> and <code>binlog_row_image=FULL</code>, and a user with replication privileges.</li>
+<li><strong>Binlog retention longer than your longest snapshot or outage.</strong> If the reader's saved position has been purged, the usual recovery is a new full snapshot.</li>
+<li>Consumers that tolerate duplicates. Delivery is normally at-least-once, and landing tables are often <em>append-only change records</em>: the same primary key appears many times, so you must take the latest version before you count anything.</li>
+</ul>
+<h2 id="7-where-it-bites">7. Where it bites</h2>
+<h3 id="worked-example-a-the-row-that-was-not-there">Worked example A: the row that was not there</h3>
+<p>Customers of the shop can ask for a preview of a personalised mug. Some previews stay <code>QUEUED</code> forever. No error, no log line.</p>
+<pre><code class="language-text">1. API       INSERT INTO previews (status = 'QUEUED')
+2. API       publish {preview_id} to a message queue
+3. worker    row = find preview by id             -- reads from a replica
+4. worker    if row exists and is QUEUED: draw it, set status = 'READY'
+             -- no else branch: no log, no update
+5. worker    acknowledge the message              -- gone for good
+</code></pre>
+<p>Step 3 is a read-after-write across two processes. If the replica is even 100 ms behind, the row does not exist there yet. The code treats &quot;I cannot see it&quot; as &quot;there is nothing to do&quot;, then acknowledges the message. A delay of milliseconds becomes a permanent loss.</p>
+<p>Lag is the natural suspect, but verify it: which server does the worker's URL name, and what was lag at the time? A null can also mean an uncommitted insert or the wrong database. The fix covers every cause: retry a bounded number of times with a fresh transaction, then read from the primary, then mark the row <code>FAILED</code> and log.</p>
+<blockquote class="the">
+<p><strong>The pattern: &quot;not found&quot; is not &quot;does not exist&quot;.</strong>
+On any read that might be stale, a null has two meanings. Never acknowledge, delete or finalise on the strength of one. Retry, then go to the primary, then fail <em>loudly</em>.</p>
+</blockquote>
+<h3 id="worked-example-b-hundreds-of-connections-before-a-single-query">Worked example B: hundreds of connections before a single query</h3>
+<p>&quot;Too many connections&quot; appears in three unrelated shop services sharing one server with <code>max_connections = 1000</code>. A new service has just scaled up:</p>
+<pre><code class="language-text">10 worker processes × pool of 15   =   150 connections per pod
+150 × 8 pods                       = 1,200, before anyone runs a query
+</code></pre>
+<p>Its driver opens the <em>whole</em> pool at start-up, in <em>every</em> process, and keeps it. Real concurrency is perhaps 30. Worse, the pool fails at once when empty instead of waiting briefly, which tempts people to raise the size. The better pool opens on demand, waits a few seconds when full, and closes idle connections. <strong>The outage hits services that did nothing wrong</strong>: connections are a shared, finite resource.</p>
+<h3 id="worked-example-c-charged-twice">Worked example C: charged twice</h3>
+<p>A job charges monthly subscription boxes. It is retried by the scheduler while the first run is still going, and some customers pay twice. The code <em>does</em> look for an existing charge, but all in one go at the start: it loads the list of unpaid customers and works from that copy. It cannot see anything another run writes after that.</p>
+<p>Checking each customer just before charging is better, but not enough: a check followed by a write is never safe under concurrency unless something serialises the pair. The database fix is a <code>UNIQUE</code> key on an <strong>idempotency key</strong> such as <code>(subscription_id, billing_month)</code>. The second insert fails, however many copies of the job are running. That is the cheapest concurrency control there is. Lesson 08 looks at using a lock instead.</p>
+<h3 id="worked-example-d-one-character-too-long">Worked example D: one character too long</h3>
+<p>A courier starts issuing parcel codes one character longer than the shop's column. A server without strict mode <strong>silently truncates</strong> the value, and tracking pages then look up a code that does not exist. MySQL in strict mode (<code>STRICT_TRANS_TABLES</code>, the default since 5.7) rejects the insert instead. A loud error at write time beats a mystery at read time.</p>
+<h3 id="worked-example-e-two-primaries">Worked example E: two primaries</h3>
+<p>During a planned switch to a new server, part of the fleet still writes to the old one. Both accept writes. That is <strong>split-brain</strong>: the histories have diverged, and someone must reconcile rows by hand. Prevention: list every client beforehand, including those that connect by raw IP; pause automation that might &quot;repair&quot; replication midway; and <em>fence</em> the old primary before opening the new one. <code>read_only</code> does not stop administrative users; use <code>super_read_only</code>, and preferably a firewall rule too.</p>
+<p>There can be an aftershock in CDC. A promoted server writes its own binlog, with its own UUID and file positions, so a reader that stored &quot;file 12, offset 400&quot; is lost. <strong>Failing over a database can break everything that remembered a position in its log.</strong> GTIDs make this survivable, but rehearse it.</p>
+<h2 id="8-practice">8. Practice</h2>
+<p><strong>Q1.</strong> An index exists on <code>(product_id, start_date, end_date)</code>. Which of these can seek: (a) <code>product_id = 5 AND end_date &gt; X</code>; (b) <code>start_date &gt; X</code>; (c) <code>product_id IN (1,2) ORDER BY start_date</code>?</p>
+<details><summary>Answer</summary>
+<p>(a) Seeks on <code>product_id</code> only. <code>start_date</code> is skipped, so <code>end_date</code> can only be checked on each entry afterwards (index condition pushdown), not used to narrow the seek. (b) Cannot seek normally: there is no left prefix. (MySQL 8 can sometimes <em>skip scan</em>, which helps only when the first column has few distinct values.) (c) Seeks to both products, but each product's dates are sorted separately, so merging them needs a filesort. With a single product the order would come free.</p>
+</details>
+<p><strong>Q2.</strong> At peak, requests start failing with &quot;pool exhausted (size 10, waited 10 s)&quot;. Someone proposes a pool of 50. What do you check first?</p>
+<details><summary>Answer</summary>
+<p>Why connections are held so long. By Little's law, ten connections at 10 ms each serve 1,000 queries per second, so either traffic is enormous or hold time has jumped. Look at slow queries, lock waits, a changed network path and HTTP calls inside transactions. Then compute 50 × processes × maximum pods against <code>max_connections</code>. If that breaks the server, you are turning one service's outage into everyone's.</p>
+</details>
+<p><strong>Q3.</strong> A user updates their address, the page reloads, and it shows the old one. A second refresh is correct. The read is annotated <code>@Transactional(readOnly = true)</code>. Explain it, and give two fixes.</p>
+<details><summary>Answer</summary>
+<p>The annotation routes the read to a replica, which had not yet replayed the update. Fix one: read from the primary on that page. Fix two: return the saved object from the update call and display that. Adding a sleep is not a fix: it only works until lag exceeds the sleep.</p>
+</details>
+<p><strong>Q4.</strong> You run <code>ALTER TABLE … ADD INDEX …, ALGORITHM=INPLACE, LOCK=NONE</code> at a quiet hour. Seconds later every query on that table hangs, though the CPU is idle. What happened?</p>
+<details><summary>Answer</summary>
+<p>Metadata lock queueing. Some session, often an idle transaction or a long report, already held the table's metadata lock. The <code>ALTER</code> waits for it, and all later queries wait behind the <code>ALTER</code>. <code>SHOW PROCESSLIST</code> will show &quot;Waiting for table metadata lock&quot;. Kill the <code>ALTER</code> first, then find the old transaction in <code>information_schema.INNODB_TRX</code>. Prevention: <code>SET SESSION lock_wait_timeout = 5</code>.</p>
+</details>
+<h2 id="9-cheat-sheet">9. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Command</th>
+<th>Look for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Is this query using an index?</td>
+<td><code>EXPLAIN SELECT …</code></td>
+<td><code>type</code> not <code>ALL</code> or <code>index</code>; small <code>rows</code></td>
+</tr>
+<tr>
+<td>Where did the time really go?</td>
+<td><code>EXPLAIN ANALYZE SELECT …</code> (8.0.18+; it <em>runs</em> the query)</td>
+<td>Estimated vs actual rows</td>
+</tr>
+<tr>
+<td>What indexes exist?</td>
+<td><code>SHOW INDEX FROM t</code></td>
+<td><code>Non_unique</code>, column order, cardinality</td>
+</tr>
+<tr>
+<td>What is running now?</td>
+<td><code>SHOW FULL PROCESSLIST</code></td>
+<td>Long <code>Time</code>; &quot;Waiting for table metadata lock&quot;</td>
+</tr>
+<tr>
+<td>Who holds a transaction open?</td>
+<td><code>SELECT * FROM information_schema.INNODB_TRX ORDER BY trx_started</code></td>
+<td>Old <code>trx_started</code></td>
+</tr>
+<tr>
+<td>Why did it deadlock?</td>
+<td><code>SHOW ENGINE INNODB STATUS</code></td>
+<td>LATEST DETECTED DEADLOCK</td>
+</tr>
+<tr>
+<td>How far behind is the replica?</td>
+<td><code>SHOW REPLICA STATUS</code> (older: <code>SHOW SLAVE STATUS</code>)</td>
+<td>Both threads Yes; lag; NULL means broken</td>
+</tr>
+<tr>
+<td>Am I on a replica?</td>
+<td><code>SELECT @@hostname, @@read_only</code></td>
+<td><code>read_only = 1</code></td>
+</tr>
+<tr>
+<td>How close to the connection limit?</td>
+<td><code>SHOW STATUS LIKE 'Threads_connected'</code> vs <code>@@max_connections</code></td>
+<td>Above about 80%</td>
+</tr>
+<tr>
+<td>Which isolation level, truly?</td>
+<td><code>SELECT @@transaction_isolation</code></td>
+<td>Not necessarily the default</td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="06-deployment-gitops.html"><small>Previous</small>Deployment and GitOps</a><a class="nx" href="08-caches-redis-aerospike.html"><small>Next</small>Caches and key-value stores (Redis and Aerospike)</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-ordered-copies-kept-in-step">1. The one idea: ordered copies, kept in step</a></li><li><a href="#2-indexes-a-sorted-copy-of-part-of-the-table">2. Indexes: a sorted copy of part of the table</a></li><li><a href="#3-transactions-isolation-and-locks">3. Transactions, isolation and locks</a></li><li><a href="#4-replication-and-the-lag-you-must-design-for">4. Replication and the lag you must design for</a></li><li><a href="#5-connection-pools-small-is-fast">5. Connection pools: small is fast</a></li><li><a href="#6-changing-big-tables-and-streaming-changes-out">6. Changing big tables, and streaming changes out</a></li><li><a href="#7-where-it-bites">7. Where it bites</a></li><li><a href="#8-practice">8. Practice</a></li><li><a href="#9-cheat-sheet">9. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

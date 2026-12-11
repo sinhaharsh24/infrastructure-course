@@ -1,0 +1,539 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Caches and key-value stores (Redis and Aerospike) · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html"><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html" aria-current=page><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 08 of 16 · about 20 min</p><h1 id="caches-and-key-value-stores-redis-and-aerospike">Caches and key-value stores (Redis and Aerospike)</h1>
+<p>A cache trades freshness for speed, and quietly becomes something your database cannot survive without. The same server then picks up two more jobs, queues and locks, that need the opposite settings. This lesson covers caching patterns, Redis and Aerospike from the inside, and what a distributed lock can and cannot promise. The habit to take away: <strong>for every key, know what breaks when it vanishes.</strong></p>
+<p>All the examples use an invented online shop. Names and numbers are illustrative.</p>
+<h2 id="1-the-one-idea-a-cache-is-a-bet-that-yesterdays-answer-will-do">1. The one idea: a cache is a bet that yesterday's answer will do</h2>
+<p>You have used a dictionary to avoid recomputing something. You do not need to have run Redis or Aerospike.</p>
+<p>A cache works because real traffic is lopsided: a small share of keys gets most of the reads. Keep that share in memory and most requests never reach the slow store. The whole economic case is one formula:</p>
+<pre><code class="language-text">average latency = hit_ratio × cache_time  +  (1 − hit_ratio) × (cache_time + origin_time)
+origin load     = requests × (1 − hit_ratio)
+</code></pre>
+<p>Now put numbers in. With a 1 ms cache and a 50 ms origin, a 90% hit ratio averages 6 ms, and 99% averages 1.5 ms. But look at the second line: going from 99% to 98% hits <strong>doubles</strong> the load on your database. A cache that has run for a year at 99% is no longer an optimisation. It is a load-bearing wall, and the database behind it is sized for 1% of the traffic. If the cache restarts empty, the origin gets 100 times its usual load.</p>
+<p>In exchange for the speed you accept a <strong>second copy that can be wrong</strong>. Every caching question is one of three: how does the copy get in, how does it get out, and what happens when it is missing for everyone at once?</p>
+<figure><img src="../images/lesson-08-1.svg" alt="Cache aside: hit path, miss path, and the write path that must invalidate" /><figcaption>The cache never talks to the database. The application keeps the two in step, so every bug here is an application bug.</figcaption></figure>
+<blockquote class="rule">
+<p><strong>Rule: decide what losing it means.</strong>
+For each key, ask &quot;if this vanished now, what breaks?&quot; <em>Nothing, just slower</em>: it is a cache. <em>Work is lost</em>: it is a queue or database, and needs persistence. <em>Two things run at once</em>: it is a lock. These three need different settings and, ideally, different servers.</p>
+</blockquote>
+<h2 id="2-getting-data-in-aside-through-behind">2. Getting data in: aside, through, behind</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Pattern</th>
+<th>Read</th>
+<th>Write</th>
+<th>Choose it when</th>
+<th>Main weakness</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cache-aside</td>
+<td>App checks cache; on a miss reads the DB and fills</td>
+<td>App writes DB, then deletes the key</td>
+<td>Default for almost everything</td>
+<td>Every caller must remember to invalidate</td>
+</tr>
+<tr>
+<td>Read-through</td>
+<td>App asks the cache library; it loads on a miss</td>
+<td>As above</td>
+<td>You want one place for loading logic</td>
+<td>The library owns your failure behaviour</td>
+</tr>
+<tr>
+<td>Write-through</td>
+<td>From cache</td>
+<td>Cache and DB, together</td>
+<td>Read soon after write</td>
+<td>Slower writes; caches data nobody reads</td>
+</tr>
+<tr>
+<td>Write-behind</td>
+<td>From cache</td>
+<td>Cache now, DB later</td>
+<td>Counters, very hot writes</td>
+<td>A crash loses acknowledged writes</td>
+</tr>
+<tr>
+<td>Refresh-ahead</td>
+<td>From cache</td>
+<td>Background job refreshes before expiry</td>
+<td>Few, very hot, predictable keys</td>
+<td>Wasted work; the job can die silently</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="why-delete-the-key-instead-of-updating-it">Why delete the key instead of updating it?</h3>
+<p>Two concurrent writers can update the database in the order A, B but update the cache in the order B, A. The cache then holds A until it expires. Deleting is idempotent, so order does not matter: the next reader loads the truth. One smaller race remains. A reader misses, reads the old value, pauses, a writer updates and deletes, then the reader stores its old value. It is rare, and the TTL is what bounds it. <strong>So always set a TTL, even when you invalidate properly.</strong> It is the upper limit on how long any bug can last.</p>
+<h3 id="what-a-typical-setup-looks-like-caching-an-access-token">What a typical setup looks like: caching an access token</h3>
+<p>The shop calls a courier's API, which needs an OAuth token valid for an hour. A small, well-made cache:</p>
+<pre><code class="language-python"><span class="k">def</span><span class="w"> </span><span class="nf">get_token</span><span class="p">():</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">cached</span> <span class="o">=</span> <span class="n">redis</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"courier:token"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">cached</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">cached</span>
+    <span class="k">except</span> <span class="n">RedisError</span><span class="p">:</span>
+        <span class="n">log</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"cache unavailable; logging in directly"</span><span class="p">)</span>
+
+    <span class="n">token</span><span class="p">,</span> <span class="n">expires_in</span> <span class="o">=</span> <span class="n">login_to_courier</span><span class="p">()</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">redis</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="s2">"courier:token"</span><span class="p">,</span> <span class="n">token</span><span class="p">,</span> <span class="n">ex</span><span class="o">=</span><span class="nb">max</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="nb">int</span><span class="p">(</span><span class="n">expires_in</span> <span class="o">*</span> <span class="mf">0.8</span><span class="p">)))</span>
+    <span class="k">except</span> <span class="n">RedisError</span><span class="p">:</span>
+        <span class="k">pass</span>
+    <span class="k">return</span> <span class="n">token</span>
+</code></pre>
+<ul>
+<li><strong>TTL tied to the data:</strong> the cached token always expires before the real one.</li>
+<li><strong>Degrades, does not fail:</strong> if Redis is down, it logs in directly. (With a short client timeout, or &quot;degrades&quot; means &quot;hangs&quot;.)</li>
+<li><strong>Explicit invalidation:</strong> the caller deletes the key if the courier rejects the token.</li>
+<li><strong>Missing:</strong> nothing stops fifty threads from all missing at the same moment and all logging in. Harmless for a cheap login, serious for an expensive query. Section 3 fixes it.</li>
+</ul>
+<h3 id="sharded-caches-and-the-second-level-cache">Sharded caches and the second-level cache</h3>
+<p>An ORM such as Hibernate can keep a <strong>second-level cache</strong> in Memcached, a layer people forget they have. With several nodes, the <em>client</em> hashes each key to choose one. <strong>Consistent hashing</strong> (Memcached clients often call it &quot;ketama&quot;) places nodes on a ring, so adding a node moves only about 1/N of the keys instead of nearly all.</p>
+<p>That is why you must not put one load-balanced address in front of those nodes. A set would land on one node, and the delete that should invalidate it on another. <strong>A sharded cache behind a round-robin balancer is a stale-data generator.</strong></p>
+<h2 id="3-getting-data-out-ttls-stampedes-and-hot-keys">3. Getting data out: TTLs, stampedes and hot keys</h2>
+<h3 id="choosing-a-ttl">Choosing a TTL</h3>
+<p>Ask the product question: &quot;how long may a user see the old value?&quot; Then add <strong>jitter</strong>: <code>ttl = base × random(0.9, 1.1)</code>. Without it, everything loaded by the same job at midnight expires together. Cache <em>negative</em> results too (&quot;no such user&quot;), with a short TTL, or someone asking for random IDs will pass straight through to your database.</p>
+<h3 id="the-stampede-also-thundering-herd-dogpile">The stampede (also: thundering herd, dogpile)</h3>
+<p>A popular key expires. In the 200 ms it takes to rebuild, 1,000 requests arrive, all miss, and all run the same heavy query. The query slows under load, so more requests pile in. The cache did not fail; it <em>expired</em>, exactly as designed.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Defence</th>
+<th>How</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Single-flight</td>
+<td>One caller rebuilds (per process, or with a short Redis lock); the others wait or get the old value</td>
+<td>If the rebuilder dies, the rest wait out the lock</td>
+</tr>
+<tr>
+<td>Stale-while-revalidate</td>
+<td>Keep a soft expiry inside the value; after it, serve stale and refresh in the background</td>
+<td>Users see slightly old data</td>
+</tr>
+<tr>
+<td>Probabilistic early refresh</td>
+<td>Each reader has a small, rising chance of refreshing early</td>
+<td>Elegant, harder to explain</td>
+</tr>
+<tr>
+<td>TTL jitter</td>
+<td>Spread expiry times</td>
+<td>Does nothing for one single hot key</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="hot-keys">Hot keys</h3>
+<p>Redis runs commands on one thread, and a cluster places each key on exactly one shard. So <strong>a hot key cannot be scaled out by adding shards</strong>. Find it with <code>redis-cli --hotkeys</code> (needs an LFU eviction policy) or a short traffic sample. Fix it with a tiny in-process cache for a second or two, or by splitting the key into copies (<code>key:1</code> … <code>key:8</code>) and reading one at random.</p>
+<p>Its cousin is the <strong>big key</strong>: one hash with a million fields. <code>HGETALL</code> on it blocks every other client while it runs, and <code>DEL</code> can too. Use <code>HSCAN</code> and <code>UNLINK</code>, and split by bucket.</p>
+<h2 id="4-redis-one-thread-and-good-data-structures">4. Redis: one thread and good data structures</h2>
+<p>Redis keeps everything in memory and executes commands <strong>one at a time on a single thread</strong> (newer versions use extra threads for network IO, but not for executing commands). Two consequences matter. Every command is <strong>atomic</strong> with no locking, so <code>INCR</code> is a correct counter. And <strong>one slow command delays everyone</strong>: <code>KEYS *</code> on ten million keys is an outage. Use <code>SCAN</code>.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Type</th>
+<th>Key commands</th>
+<th>Good for</th>
+<th>In the shop</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>String</td>
+<td><code>GET SET INCR</code></td>
+<td>Cached values, counters, locks</td>
+<td>Courier token; &quot;already emailed?&quot; via <code>SET NX EX</code></td>
+</tr>
+<tr>
+<td>Hash</td>
+<td><code>HSET HGET HINCRBY</code></td>
+<td>An object with fields</td>
+<td>A shopping basket</td>
+</tr>
+<tr>
+<td>List</td>
+<td><code>LPUSH BRPOP</code></td>
+<td>Simple queues</td>
+<td>Image-resize jobs</td>
+</tr>
+<tr>
+<td>Set</td>
+<td><code>SADD SISMEMBER</code></td>
+<td>Membership, unique things</td>
+<td>Products on sale</td>
+</tr>
+<tr>
+<td>Sorted set</td>
+<td><code>ZADD ZRANGEBYSCORE</code></td>
+<td>Leaderboards, time-ordered work, rate limits</td>
+<td>Retry queue: score = time when due</td>
+</tr>
+<tr>
+<td>Stream</td>
+<td><code>XADD XREADGROUP</code></td>
+<td>A log with consumer groups</td>
+<td>Order events, at small scale</td>
+</tr>
+</tbody>
+</table></div>
+<p>The sorted-set retry queue is worth copying. <code>ZADD retry &lt;due-time&gt; &lt;id&gt;</code> schedules an item. <code>ZRANGEBYSCORE retry -inf &lt;now&gt; LIMIT 0 N</code> fetches what is due. <code>ZREM</code> removes it on success. Because an item stays until it succeeds, a crashed worker loses nothing. With several workers, claim an item by first pushing its score a minute into the future in a Lua script.</p>
+<blockquote class="trap">
+<p><strong>Trap: two commands are not one.</strong>
+<code>HSET key …</code> then <code>EXPIRE key ttl</code> is not atomic. If the process dies between the two, the key lives for ever. Over months this quietly fills memory. Use <code>SET … EX</code> for strings, and <code>MULTI/EXEC</code> or a Lua script for anything larger.</p>
+</blockquote>
+<h3 id="persistence">Persistence</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>How</th>
+<th>On a crash you lose</th>
+<th>Cost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>None</td>
+<td>nothing is written</td>
+<td>Everything</td>
+<td>None</td>
+</tr>
+<tr>
+<td>RDB snapshot</td>
+<td>Fork, then write the whole dataset to a file</td>
+<td>Minutes: all since the last snapshot</td>
+<td>Fork pause; copy-on-write memory, up to double in the worst case</td>
+</tr>
+<tr>
+<td>AOF <code>everysec</code></td>
+<td>Append each write; fsync once a second</td>
+<td>About 1 second</td>
+<td>Some disk IO; a log that must be rewritten</td>
+</tr>
+<tr>
+<td>AOF <code>always</code></td>
+<td>fsync on every write</td>
+<td>Almost nothing</td>
+<td>Much slower</td>
+</tr>
+</tbody>
+</table></div>
+<p>Read the settings literally. <code>save 60 1000000</code> says &quot;snapshot if a million keys change within one minute&quot;. On a quiet server that is a way of writing &quot;never&quot;, yet it looks like persistence in a review. Check <code>rdb_last_save_time</code> in <code>INFO persistence</code>.</p>
+<h3 id="eviction-what-happens-when-memory-is-full">Eviction: what happens when memory is full</h3>
+<p><code>maxmemory</code> sets the limit and <code>maxmemory-policy</code> sets the response:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Policy</th>
+<th>When full</th>
+<th>Use for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>noeviction</code> (default)</td>
+<td>Writes fail with an OOM error; reads work</td>
+<td>Queues, locks, anything you must not lose</td>
+</tr>
+<tr>
+<td><code>allkeys-lru</code> / <code>allkeys-lfu</code></td>
+<td>Drops the least recently / least frequently used key</td>
+<td>Pure caches</td>
+</tr>
+<tr>
+<td><code>volatile-lru</code></td>
+<td>Drops only keys <em>that have a TTL</em></td>
+<td>Mixed use, with the warning in section 5</td>
+</tr>
+<tr>
+<td><code>volatile-ttl</code></td>
+<td>Drops the key closest to expiry</td>
+<td>Rarely</td>
+</tr>
+</tbody>
+</table></div>
+<p>If <code>maxmemory</code> is 0 there is no limit on a 64-bit server: Redis grows until the operating system kills it. Set a limit, and leave headroom for forks and buffers.</p>
+<h3 id="replication-sentinel-and-cluster">Replication, Sentinel and Cluster</h3>
+<ul>
+<li><strong>Replication</strong> is asynchronous. A failover can lose the last writes, <em>including a lock you just acquired</em>.</li>
+<li><strong>Sentinel</strong> is a set of watchers that agree the primary is dead and promote a replica. Clients must ask Sentinel where the primary is.</li>
+<li><strong>Cluster</strong> splits keys across shards by hash slot (16,384 of them). Multi-key commands work only within one slot, so related keys share a tag: <code>{user:42}:cart</code>, <code>{user:42}:offers</code>.</li>
+</ul>
+<p>A full resync can fail for ever under load. The primary buffers every write made while the replica loads its snapshot. If that buffer passes its limit (by default <code>client-output-buffer-limit replica 256mb 64mb 60</code>: 256 MB at any moment, or 64 MB for 60 seconds), the primary drops the replica, which starts again from nothing. It looks like a replica that is always &quot;nearly ready&quot;. Raise the limit, or resync when quiet.</p>
+<h2 id="5-what-a-typical-setup-looks-like">5. What a typical setup looks like</h2>
+<p><strong>A pure cache:</strong></p>
+<pre><code class="language-conf">maxmemory 4gb
+maxmemory-policy allkeys-lfu
+appendonly no
+save &quot;&quot;
+</code></pre>
+<p><strong>A queue or lock store:</strong></p>
+<pre><code class="language-conf">maxmemory 2gb
+maxmemory-policy noeviction
+appendonly yes
+appendfsync everysec
+</code></pre>
+<p>The two disagree on every line, and that is the point. Before touching any Redis server, know five things about it: version, memory used against <code>maxmemory</code>, eviction policy, persistence, and whether it has a replica. A surprising number of outages start with &quot;we thought it was just a cache&quot;.</p>
+<h3 id="one-redis-three-jobs">One Redis, three jobs</h3>
+<p>Suppose the shop puts caches, queues and locks in one instance, and picks <code>volatile-lru</code> as a compromise. Queue keys have no TTL, so they are never evicted. Good. But what <em>does</em> have a TTL? Caches, <strong>and locks</strong>. Under memory pressure, Redis may delete a lock that is still held, and a second worker will then acquire it. Nobody logs anything.</p>
+<blockquote class="rule">
+<p><strong>Rule: do not mix caches and locks in one instance.</strong>
+A cache wants &quot;drop anything when full&quot;. A queue or lock wants &quot;never drop anything&quot;. One <code>maxmemory-policy</code> cannot serve both. Use two instances, even two small ones.</p>
+</blockquote>
+<h2 id="6-aerospike-when-the-hot-set-does-not-fit-in-ram">6. Aerospike: when the hot set does not fit in RAM</h2>
+<p>Redis keeps everything in memory, so a terabyte of data needs a terabyte of RAM. Aerospike's usual configuration makes a different bargain: <strong>the index lives in RAM and the data lives on SSD</strong>. Every record costs <strong>64 bytes</strong> of index memory per copy, whatever its size. A read is one hash lookup in RAM and one SSD read, so about a millisecond. It is multi-threaded and clustered from the start.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Aerospike</th>
+<th>Roughly like</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Namespace</td>
+<td>A database</td>
+<td>Owns storage, replication factor and memory limits. Set in the config file; changing it is an operations task</td>
+</tr>
+<tr>
+<td>Set</td>
+<td>A table</td>
+<td>A label on a record. No schema</td>
+</tr>
+<tr>
+<td>Record</td>
+<td>A row</td>
+<td>Found by a 20-byte hash (RIPEMD-160) of set + key</td>
+</tr>
+<tr>
+<td>Bin</td>
+<td>A column</td>
+<td>Typed, and can differ per record. Lists and maps have atomic server-side operations</td>
+</tr>
+<tr>
+<td>Generation</td>
+<td>A version number</td>
+<td>Goes up on every write. Enables compare-and-set</td>
+</tr>
+<tr>
+<td>TTL (void-time)</td>
+<td>Expiry</td>
+<td>Per record. A background thread (<em>nsup</em>) removes expired records</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="sizing-one-on-paper">Sizing one on paper</h3>
+<p>Say the shop stores 50 million user profiles of 1 KB each, with two copies:</p>
+<pre><code class="language-text">index RAM  = 50 million × 64 bytes × 2 copies  =  6.4 GB across the cluster
+SSD data   = 50 million × 1 KB × 2 copies      =  100 GB, plus room to defragment
+</code></pre>
+<p>Holding the same data in Redis would need over 100 GB of RAM. Two more checks. Replication factor 2 on a <em>one-node</em> cluster still means one copy: there is nowhere to put the other. And plan for a node's loss: the survivors must have room for its share.</p>
+<h3 id="two-ways-to-lay-out-keys">Two ways to lay out keys</h3>
+<p>A question like &quot;is this user blocked from this promotion?&quot; can be stored two ways:</p>
+<ul>
+<li><strong>One record per member</strong>, with a key like <code>blocked:SPRING:user42</code>. Existence <em>is</em> the answer. Cheap to check, cheap to change one, and each costs 64 bytes of RAM. Good when the list changes often.</li>
+<li><strong>One record holding a list.</strong> A single read brings all of it. Fine for hundreds. Adding one member rewrites the record, and records have a maximum size (configurable; commonly 1 MB, up to 8 MB).</li>
+</ul>
+<p>Either way, give the key a TTL of <em>promotion end + a margin</em>, such as a day. Without it, a check just after midnight may find the list gone while an order is still in progress. <strong>A supporting key should outlive the thing it supports.</strong></p>
+<h3 id="choosing-between-them">Choosing between them</h3>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Need</th>
+<th>Redis</th>
+<th>Aerospike</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Rich structures: sorted sets, streams, Lua</td>
+<td><strong>Yes</strong></td>
+<td>Lists and maps only</td>
+</tr>
+<tr>
+<td>Dataset larger than RAM</td>
+<td>No</td>
+<td><strong>Yes</strong></td>
+</tr>
+<tr>
+<td>Hundreds of millions of small keyed records at steady latency</td>
+<td>Expensive</td>
+<td><strong>Yes</strong></td>
+</tr>
+<tr>
+<td>Locks, rate limits, small queues</td>
+<td><strong>Yes</strong></td>
+<td>Possible, with generation checks</td>
+</tr>
+<tr>
+<td>Simple to run</td>
+<td><strong>Yes</strong></td>
+<td>More to learn; wants good SSDs</td>
+</tr>
+<tr>
+<td>Many tiny values (a few bytes each)</td>
+<td>Wasteful unless packed</td>
+<td>Wasteful: the 64-byte index outweighs the value</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote class="trap">
+<p><strong>Trap: three Aerospike surprises.</strong>
+<strong>(1)</strong> <code>default-ttl 0</code> means <em>never expire</em>, not &quot;immediately&quot;. <strong>(2)</strong> The server stores only a hash of the key unless the client writes with <code>sendKey = true</code>. A scan to &quot;delete everything with this prefix&quot; cannot see the names of the others, and it visits the <em>whole set</em> anyway. <strong>(3)</strong> A client object created once at start-up, with a swallowed connection error, leaves a pod that is broken until someone restarts it. Fail the readiness probe instead.</p>
+</blockquote>
+<h2 id="7-distributed-locks">7. Distributed locks</h2>
+<p>A lock across machines looks easy:</p>
+<pre><code class="language-text">SET lock:invoice:8091  &lt;random token&gt;  NX  EX 300     # only if absent; expires by itself
+</code></pre>
+<p><code>NX</code> gives mutual exclusion. <code>EX</code> stops a crashed holder from blocking everyone for ever. The token lets you prove the lock is yours. Releasing must be <em>check and delete</em> in one step:</p>
+<pre><code class="language-lua"><span class="c1">-- atomic on the server</span>
+<span class="kr">if</span><span class="w"> </span><span class="nv">redis</span><span class="p">.</span><span class="nf">call</span><span class="p">(</span><span class="s2">"GET"</span><span class="p">,</span><span class="w"> </span><span class="nv">KEYS</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="nv">ARGV</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="w"> </span><span class="kr">then</span>
+<span class="w">  </span><span class="kr">return</span><span class="w"> </span><span class="nv">redis</span><span class="p">.</span><span class="nf">call</span><span class="p">(</span><span class="s2">"DEL"</span><span class="p">,</span><span class="w"> </span><span class="nv">KEYS</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span>
+<span class="kr">else</span>
+<span class="w">  </span><span class="kr">return</span><span class="w"> </span><span class="mi">0</span>
+<span class="kr">end</span>
+</code></pre>
+<p>Three implementations you are likely to meet, measured against that standard:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Acquire</th>
+<th>Release</th>
+<th>Verdict</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SET NX EX</code> with a random token</td>
+<td><code>GET</code>, compare, then <code>DEL</code> from the client</td>
+<td>Ownership checked, but in two steps: the lock can expire and be taken by another between them</td>
+</tr>
+<tr>
+<td><code>SET NX PX</code> with a fixed value such as <code>&quot;locked&quot;</code></td>
+<td>Plain <code>DEL</code></td>
+<td>No ownership at all: a slow holder deletes someone else's lock</td>
+</tr>
+<tr>
+<td><code>SET NX EX</code>, never released on success</td>
+<td>Expires by itself</td>
+<td>Not a lock but a <em>claim</em>: &quot;I am handling this one&quot;. Right for de-duplication</td>
+</tr>
+</tbody>
+</table></div>
+<p>Check the retry loop too. &quot;Retry 10 times&quot; with no sleep between tries gives up after a few network round trips, which is not the same as &quot;wait a while&quot;.</p>
+<h3 id="a-lock-is-a-lease-not-a-guarantee">A lock is a lease, not a guarantee</h3>
+<p>Suppose worker A takes a 30-second lock, then stalls for 40 (a garbage collection pause, a slow call, a frozen VM). The lock expires. Worker B takes it, correctly. A wakes up, <em>believing it still holds the lock</em>, and writes. Two writers. No Redis setting prevents this, because the fault is in time itself: A cannot know it was asleep. Redlock (a majority of several Redis servers) survives a server dying, but not this.</p>
+<p>The real answer is a <strong>fencing token</strong>: each acquisition gets an increasing number, and the <em>resource</em> rejects anything older than the highest it has seen. When the resource is a database, a unique key or a conditional update does a similar job.</p>
+<blockquote class="rule">
+<p><strong>Rule: a lock for efficiency, a constraint for correctness.</strong>
+Use a Redis lock to <em>avoid wasting work</em>. If running twice would be <em>wrong</em> (money, stock, messages), the protection must be in the store that holds the truth: a unique key, a conditional <code>UPDATE</code>, or an idempotency key. Then the lock may fail and nothing bad happens.</p>
+</blockquote>
+<h3 id="when-redis-is-down-open-or-closed">When Redis is down: open or closed?</h3>
+<p>Every caller makes this choice, often by accident:</p>
+<ul>
+<li><strong>Fail closed:</strong> no lock, no work. Right for charging money, where running late beats running twice.</li>
+<li><strong>Fail open:</strong> carry on without it. Right for a delivery notification, where silence is worse than a repeat.</li>
+<li><strong>Fail by accident:</strong> the lock call returns true, false, or <em>null</em> when there is no connection. A caller that tests &quot;is not false&quot; treats null as acquired. It may be intended, but nothing says so. Make it explicit.</li>
+</ul>
+<h2 id="8-where-it-bites">8. Where it bites</h2>
+<h3 id="worked-example-a-the-double-charge-and-the-lock-that-followed">Worked example A: the double charge, and the lock that followed</h3>
+<p>Lesson 07's subscription job charged some customers twice, because the scheduler retried it while the first run was still going. The team adds locks:</p>
+<ul>
+<li><strong>A run lock</strong> with a TTL several times longer than the longest run. A second run exits at once.</li>
+<li><strong>A lock per subscription</strong> around the check-then-charge.</li>
+<li><strong>A random token</strong>, so a run cannot release another's lock.</li>
+<li><strong>Fails closed</strong> if Redis is unavailable.</li>
+</ul>
+<p>That is careful work, and it makes a double charge unlikely. It does not make it impossible: if one charge hangs past its lock's TTL, or the key is lost in a failover, two runs can interleave again. A unique key on <code>(subscription_id, billing_month)</code> in the payments database closes the hole.</p>
+<p>Notice also the cost of a long lease. If the pod is killed outright, its clean-up code never runs, and nobody can run the job until the TTL ends. For a daily job that is a fair trade. For an hourly one it may not be.</p>
+<h3 id="worked-example-b-the-same-text-message-twice">Worked example B: the same text message twice</h3>
+<p>A warehouse system posts &quot;parcel shipped&quot; to the shop, sometimes twice within a fraction of a second, and the copies land on different pods. The guard records a notification <em>after</em> it is sent, so two in flight together both see &quot;not sent yet&quot;, and the customer gets two texts.</p>
+<p><strong>Fix:</strong> claim <em>before</em> sending, with <code>SET shipped:order91 &lt;token&gt; NX EX 15</code>, and store the permanent &quot;sent&quot; record afterwards. Make the claim shorter than the caller's retry delay, so a genuine retry gets through. A definite failure (the SMS provider said no) releases the claim at once. An <em>ambiguous</em> failure (a timeout) does not: it waits for the TTL. That distinction, between &quot;I know it failed&quot; and &quot;I do not know&quot;, is the whole art of de-duplication.</p>
+<h3 id="worked-example-c-the-copy-that-was-not-a-copy">Worked example C: the copy that was not a copy</h3>
+<p>The shop is moving to a new Redis server. A sync tool fills the new one, and dashboards show the server up and the tool running. In fact the tool restarts every minute: it meets a key that already exists at the target, <code>RESTORE</code> answers <code>BUSYKEY</code>, it exits, and its supervisor starts it again from the beginning.</p>
+<p>Anyone switching traffic on the strength of the dashboard would move customers to an incomplete copy. <strong>&quot;The process is running&quot; and &quot;the data is current&quot; are different facts.</strong> Before trusting any replica, compare key counts and check that a fresh write arrives. Alert on restart count and on lag, not on liveness.</p>
+<h2 id="9-practice">9. Practice</h2>
+<p><strong>Q1.</strong> A cache has a 95% hit ratio at 10,000 requests per second. The database copes with 1,500 queries per second. You must restart the cache, which is memory-only. What happens, and how do you do it safely?</p>
+<details><summary>Answer</summary>
+<p>Normal database load is 5% of 10,000, which is 500 per second. With an empty cache it is 10,000: more than six times what it can take. It slows, requests time out before filling the cache, and the cache <em>cannot warm up</em>: a stable failure. Safely: warm a second instance first (by replication or by replaying popular keys) and switch; or move traffic over a few percent at a time; or put single-flight and a concurrency limit in front of the database so that it degrades instead of collapsing.</p>
+</details>
+<p><strong>Q2.</strong> A Redis at <code>maxmemory</code> with <code>volatile-lru</code> begins returning OOM errors on writes, though thousands of keys look idle. How?</p>
+<details><summary>Answer</summary>
+<p><code>volatile-*</code> policies evict only keys with a TTL. If most memory is held by keys without one (for example, leftovers from an <code>HSET</code> whose <code>EXPIRE</code> never ran), there is nothing eligible and it behaves as <code>noeviction</code>. Compare <code>keys</code> with <code>expires</code> in <code>INFO keyspace</code>. Fix the writers so they set TTLs; do not just raise the limit.</p>
+</details>
+<p><strong>Q3.</strong> Your job takes a 60-second lock and usually finishes in 20. Once a week the work is done twice. Give two explanations and a fix that covers both.</p>
+<details><summary>Answer</summary>
+<p>One: the job occasionally exceeds 60 seconds (a pause or slow dependency), the lock expires and another worker starts. Two: the lock was evicted, or lost in a failover, because Redis replicates asynchronously. A longer TTL helps the first only. A fix for both is to make the work idempotent: a unique key or conditional update on the result, so that a second run changes nothing.</p>
+</details>
+<p><strong>Q4.</strong> You have 400 million user flags, each about 10 bytes, read at 50,000 per second. Redis or Aerospike?</p>
+<details><summary>Answer</summary>
+<p>Neither, as plain keys. In Aerospike the index alone is 400 million × 64 bytes ≈ 26 GB of RAM per copy, for 4 GB of data. In Redis, per-key overhead is commonly 50–100 bytes, so about 24–44 GB in total. Instead <em>pack</em> them: group users into buckets of 1,000 (a map bin in Aerospike, a hash or bitmap in Redis). That cuts key overhead by up to a thousand. Measure with a sample before buying anything.</p>
+</details>
+<h2 id="10-cheat-sheet">10. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Command</th>
+<th>Look for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Is the cache working?</td>
+<td><code>INFO stats</code></td>
+<td><code>keyspace_hits / (hits + misses)</code>; <code>evicted_keys</code> rising</td>
+</tr>
+<tr>
+<td>Memory and limit?</td>
+<td><code>INFO memory</code></td>
+<td><code>used_memory</code> vs <code>maxmemory</code>; <code>maxmemory_policy</code></td>
+</tr>
+<tr>
+<td>Which keys never expire?</td>
+<td><code>INFO keyspace</code></td>
+<td><code>keys</code> much larger than <code>expires</code></td>
+</tr>
+<tr>
+<td>What is slow?</td>
+<td><code>SLOWLOG GET 10</code></td>
+<td><code>KEYS</code>, <code>HGETALL</code>, big <code>DEL</code></td>
+</tr>
+<tr>
+<td>Which keys are big or hot?</td>
+<td><code>redis-cli --bigkeys</code> · <code>--hotkeys</code></td>
+<td>Run on a replica or off-peak</td>
+</tr>
+<tr>
+<td>Is it safe to lose?</td>
+<td><code>CONFIG GET save</code> · <code>CONFIG GET appendonly</code></td>
+<td>A save rule that can never fire</td>
+</tr>
+<tr>
+<td>Replica healthy?</td>
+<td><code>INFO replication</code></td>
+<td><code>master_link_status:up</code>; offset advancing</td>
+</tr>
+<tr>
+<td>Who holds the lock?</td>
+<td><code>GET key</code> · <code>TTL key</code></td>
+<td>TTL −1 means it never expires</td>
+</tr>
+<tr>
+<td>Find keys safely</td>
+<td><code>SCAN 0 MATCH p:* COUNT 500</code></td>
+<td>Never <code>KEYS</code> in production</td>
+</tr>
+<tr>
+<td>Aerospike health</td>
+<td><code>asadm -e &quot;info&quot;</code></td>
+<td>Cluster size, objects, stop-writes</td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="07-relational-databases.html"><small>Previous</small>Relational databases in production (MySQL)</a><a class="nx" href="09-document-widecolumn-stores.html"><small>Next</small>Document and wide-column stores (MongoDB and HBase)</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-a-cache-is-a-bet-that-yesterdays-answer-will-do">1. The one idea: a cache is a bet that yesterday's answer will do</a></li><li><a href="#2-getting-data-in-aside-through-behind">2. Getting data in: aside, through, behind</a></li><li><a href="#3-getting-data-out-ttls-stampedes-and-hot-keys">3. Getting data out: TTLs, stampedes and hot keys</a></li><li><a href="#4-redis-one-thread-and-good-data-structures">4. Redis: one thread and good data structures</a></li><li><a href="#5-what-a-typical-setup-looks-like">5. What a typical setup looks like</a></li><li><a href="#6-aerospike-when-the-hot-set-does-not-fit-in-ram">6. Aerospike: when the hot set does not fit in RAM</a></li><li><a href="#7-distributed-locks">7. Distributed locks</a></li><li><a href="#8-where-it-bites">8. Where it bites</a></li><li><a href="#9-practice">9. Practice</a></li><li><a href="#10-cheat-sheet">10. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 274.0" role="img" aria-label="After migration the old load balancer stays up with no backends and answers 503 to every client that still remembers it"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="274.0" fill="#F2F4F6"/>
+        <defs><marker id="mk162" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="16" class="svg-title svg-accent">OLD FRONT DOOR LEFT OPEN, NOBODY BEHIND IT</text>
+        <rect x="0" y="34" width="200" height="44" rx="9" class="fill-surface"/><rect x="0" y="34" width="200" height="44" rx="9" class="stroke-line"/>
+        <text x="10" y="56" class="svg-label svg-ink">clients using DNS</text>
+        <text x="10" y="73" class="svg-label svg-accent">found the new address</text>
+        <rect x="0" y="96" width="200" height="62" rx="9" class="fill-surface"/><rect x="0" y="96" width="200" height="62" rx="9" class="stroke-line"/>
+        <text x="10" y="118" class="svg-label svg-ink">IP in a constant</text>
+        <text x="10" y="135" class="svg-label svg-warn">hosts file on a VM</text>
+        <text x="10" y="152" class="svg-label svg-warn">cached connection</text>
+        <path d="M200 56 L336 56" class="stroke-accent" marker-end="url(#mk162)"/>
+        <path d="M200 126 L336 126" class="stroke-muted" marker-end="url(#mk162)"/>
+        <rect x="340" y="34" width="220" height="44" rx="9" class="fill-sunken"/><rect x="340" y="34" width="220" height="44" rx="9" class="stroke-accent"/>
+        <text x="350" y="56" class="svg-label svg-ink">new load balancer</text>
+        <text x="350" y="73" class="svg-label svg-muted">healthy pods</text>
+        <rect x="340" y="96" width="220" height="62" rx="9" class="fill-surface"/><rect x="340" y="96" width="220" height="62" rx="9" class="stroke-line"/>
+        <text x="350" y="118" class="svg-label svg-ink">old load balancer</text>
+        <text x="350" y="135" class="svg-label svg-muted">192.0.2.88</text>
+        <text x="350" y="152" class="svg-label svg-danger">still accepts connections</text>
+        <path d="M560 56 L686 56" class="stroke-accent" marker-end="url(#mk162)"/>
+        <path d="M560 126 L686 126" class="stroke-muted" marker-end="url(#mk162)"/>
+        <rect x="690" y="34" width="200" height="44" rx="9" class="fill-sunken"/><rect x="690" y="34" width="200" height="44" rx="9" class="stroke-accent"/>
+        <text x="700" y="56" class="svg-label svg-ink">new cluster</text>
+        <rect x="690" y="96" width="200" height="62" rx="9" class="fill-sunken"/><rect x="690" y="96" width="200" height="62" rx="9" class="stroke-line"/>
+        <text x="700" y="118" class="svg-label svg-ink">old cluster</text>
+        <text x="700" y="135" class="svg-label svg-danger">replicas: 0</text>
+        <text x="700" y="152" class="svg-label svg-danger">no healthy backend</text>
+        <text x="0" y="196" class="svg-label svg-warn">A closed door says &quot;connection refused&quot;: instant, obvious, easily searched for.</text>
+        <text x="0" y="218" class="svg-label svg-danger">A zombie door says &quot;503&quot;: it looks like the service is ill, so you debug the service.</text>
+        <text x="0" y="240" class="svg-label svg-muted">Scaling to zero is the right first step. Leaving the door open for weeks is not.</text>
+      </svg>

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 292.0" role="img" aria-label="One application write goes to the primary, then through the binlog to a replica and a warehouse"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="292.0" fill="#F2F4F6"/>
+<defs><marker id="m7a" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs><text x="0" y="14" class="svg-title svg-accent">WHERE ONE ROW LIVES</text>
+<rect x="0" y="90" width="130" height="62" rx="8" class="fill-surface stroke-line"/><text x="10" y="110" class="svg-label svg-ink">application</text><text x="10" y="127" class="svg-label svg-muted">connection pool</text>
+<path d="M130 110 L188 110" class="stroke-muted" marker-end="url(#m7a)"/>
+<text x="134" y="104" class="svg-label svg-muted">write</text>
+<rect x="192" y="30" width="250" height="178" rx="8" class="fill-sunken stroke-accent"/><text x="202" y="50" class="svg-label svg-ink">PRIMARY</text>
+<rect x="206" y="62" width="222" height="30" rx="8" class="fill-surface stroke-line"/><text x="216" y="82" class="svg-label svg-ink">clustered index (the table)</text>
+<rect x="206" y="97" width="222" height="30" rx="8" class="fill-surface stroke-line"/><text x="216" y="117" class="svg-label svg-ink">secondary indexes</text>
+<rect x="206" y="132" width="222" height="30" rx="8" class="fill-surface stroke-line"/><text x="216" y="152" class="svg-label svg-ink">redo log + old versions</text>
+<rect x="206" y="167" width="222" height="30" rx="8" class="fill-surface stroke-accent"/><text x="216" y="187" class="svg-label svg-ink">binlog: ordered row changes</text>
+<path d="M442 182 L518 110" class="stroke-muted" marker-end="url(#m7a)"/>
+<path d="M442 186 L518 218" class="stroke-muted" marker-end="url(#m7a)"/>
+<rect x="522" y="64" width="190" height="78" rx="8" class="fill-surface stroke-line"/><text x="532" y="84" class="svg-label svg-ink">REPLICA</text><text x="532" y="101" class="svg-label svg-muted">same indexes, replayed</text><text x="532" y="118" class="svg-label svg-muted">read-only, lag &gt;= 0</text>
+<rect x="522" y="190" width="190" height="62" rx="8" class="fill-surface stroke-line"/><text x="532" y="210" class="svg-label svg-ink">CDC reader</text><text x="532" y="227" class="svg-label svg-muted">warehouse / search copy</text>
+<path d="M522 76 C 400 8, 200 8, 66 86" class="stroke-muted" marker-end="url(#m7a)"/>
+<text x="250" y="22" class="svg-label svg-muted">reads that can tolerate lag</text>
+<text x="730" y="92" class="svg-label svg-warn">behind by ms to</text>
+<text x="730" y="108" class="svg-label svg-warn">minutes</text>
+<text x="730" y="216" class="svg-label svg-warn">behind by minutes</text>
+<text x="730" y="232" class="svg-label svg-warn">to hours</text>
+<text x="192" y="232" class="svg-label svg-muted">inside this box everything</text>
+<text x="192" y="248" class="svg-label svg-muted">agrees at commit</text>
+      </svg>

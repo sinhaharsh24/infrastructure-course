@@ -1,0 +1,600 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kubernetes essentials · Infrastructure Foundations</title><meta name="description" content="A practical course in how production systems work."><link rel="icon" href="data:,"><link rel="stylesheet" href="../style.css"><script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script></head><body><a class="skip" href="#content">Skip to content</a><header class="bar"><button class="menu" aria-expanded="false" aria-controls="nav">Lessons</button><a class="brand" href="../index.html">Infrastructure Foundations</a><button class="theme">Light / dark</button></header><div class="layout"><nav id="nav" aria-label="Lessons"><ol><li><a href="../lessons/01-request-path.html"><span>01</span>How a request reaches a service</a></li><li><a href="../lessons/02-processes-vms-containers.html"><span>02</span>Processes, VMs and containers</a></li><li><a href="../lessons/03-kubernetes.html" aria-current=page><span>03</span>Kubernetes essentials</a></li><li><a href="../lessons/04-internal-networking.html"><span>04</span>Internal networking and service discovery</a></li><li><a href="../lessons/05-config-secrets.html"><span>05</span>Configuration and secrets</a></li><li><a href="../lessons/06-deployment-gitops.html"><span>06</span>Deployment and GitOps</a></li><li><a href="../lessons/07-relational-databases.html"><span>07</span>Relational databases in production (MySQL)</a></li><li><a href="../lessons/08-caches-redis-aerospike.html"><span>08</span>Caches and key-value stores (Redis and Aerospike)</a></li><li><a href="../lessons/09-document-widecolumn-stores.html"><span>09</span>Document and wide-column stores (MongoDB and HBase)</a></li><li><a href="../lessons/10-search-solr.html"><span>10</span>Search engines (Solr)</a></li><li><a href="../lessons/11-kafka.html"><span>11</span>Kafka and event streaming</a></li><li><a href="../lessons/12-batch-jobs-scheduling.html"><span>12</span>Batch jobs and scheduling</a></li><li><a href="../lessons/13-observability.html"><span>13</span>Observability: logs, metrics and traces</a></li><li><a href="../lessons/14-resilience-patterns.html"><span>14</span>Resilience patterns</a></li><li><a href="../lessons/15-data-platform.html"><span>15</span>Data platform basics</a></li><li><a href="../lessons/16-cloud-migrations.html"><span>16</span>Cloud migrations: moving a running system</a></li></ol></nav><main id="content"><article><p class="eyebrow">Lesson 03 of 16 · about 20 min</p><h1 id="kubernetes-essentials">Kubernetes essentials</h1>
+<p>Kubernetes does not simply run your commands. It stores a description of what should exist, and a set of independent loops work continuously to make reality match. Every useful behaviour (self-healing, rolling updates, autoscaling) is one of those loops, and so is almost every nasty surprise. The habit to take away: <strong>for anything Kubernetes did, ask which loop did it, and what it believed the desired state was.</strong></p>
+<h2 id="1-the-one-idea-desired-state-and-a-loop">1. The one idea: desired state and a loop</h2>
+<p>You need to know what a container is (<a href="02-processes-vms-containers.html">lesson 02</a>) and how a request finds a service (<a href="01-request-path.html">lesson 01</a>). You do not need to have run a cluster.</p>
+<p>The instinct from running servers is imperative: start this process, restart that one. Kubernetes works the other way round. You submit an object that says &quot;there should be four copies of this container&quot;. The object is saved. Some time later a program notices that there are zero copies and creates four. If one dies next Tuesday at 3 a.m., the same program notices three and creates one.</p>
+<p>That program is a <strong>controller</strong>, and what it does is called <strong>reconciliation</strong>:</p>
+<pre><code class="language-text"># every controller in Kubernetes is a version of this
+loop forever:
+    desired = read the spec from the API server
+    actual  = look at what really exists
+    if desired != actual:
+        take one small step towards desired
+</code></pre>
+<p>Three consequences explain most of what you will see.</p>
+<ul>
+<li><strong>The loop reacts to the current difference, not to history.</strong> Controllers are &quot;level-triggered&quot;. One that was offline for ten minutes does not replay the events it missed. It looks at the state and acts.</li>
+<li><strong><code>kubectl apply</code> returning successfully means &quot;saved&quot;, not &quot;done&quot;.</strong> The API server accepted your wish. Whether any pod started is a separate question.</li>
+<li><strong>Fighting the loop is pointless.</strong> Delete a pod by hand and the controller makes another. To change what exists, change the desired state.</li>
+</ul>
+<blockquote class="trap">
+<p><strong>Trap: the loop does not know what your code means</strong></p>
+<p>Reconciliation can only compare what it can see: a count, an exit code, a probe result. It cannot see that a batch of payments is half done, or that a consumer's threads have died inside a healthy-looking process. The gap between what Kubernetes can see and what you care about is where the incidents live. Section 7 has an example of each.</p>
+</blockquote>
+<h2 id="2-the-control-plane-who-does-what">2. The control plane: who does what</h2>
+<p>A cluster has two halves. The <strong>control plane</strong> stores desired state and makes decisions. The <strong>nodes</strong> are machines that run containers. On a managed service (GKE, AKS, EKS) the provider runs the control plane, so you only see it through the API.</p>
+<figure><img src="../images/lesson-03-1.svg" alt="Control plane with API server, etcd, scheduler and controllers; each node runs a kubelet, a network data plane and pods" /><figcaption>Components do not call each other. Each one reads and writes through the API server, the only one that touches etcd.</figcaption></figure>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Its job</th>
+<th>If it stops</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>API server</strong></td>
+<td>The only front door. Authenticates, validates and stores every object, and lets clients watch for changes</td>
+<td>No changes are possible. Running pods keep running</td>
+</tr>
+<tr>
+<td><strong>etcd</strong></td>
+<td>A consistent key-value store holding all objects</td>
+<td>As above. Losing its data means losing the cluster's desired state</td>
+</tr>
+<tr>
+<td><strong>scheduler</strong></td>
+<td>Finds a node for each pod that has none, using resource <em>requests</em> and placement rules</td>
+<td>New pods stay <code>Pending</code></td>
+</tr>
+<tr>
+<td><strong>controller manager</strong></td>
+<td>Runs the built-in loops: Deployment, ReplicaSet, Job, CronJob and many more</td>
+<td>No self-healing, no rollouts, no cron</td>
+</tr>
+<tr>
+<td><strong>kubelet</strong></td>
+<td>One per node. Starts the containers assigned to its node, runs the probes, reports status</td>
+<td>That node goes <code>NotReady</code> and its pods are replaced elsewhere</td>
+</tr>
+<tr>
+<td><strong>network data plane</strong></td>
+<td>Makes Service addresses work (kube-proxy, or an eBPF replacement such as Cilium)</td>
+<td>Service routing on that node goes stale or breaks</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="what-happens-when-you-apply-a-deployment">What happens when you apply a Deployment</h3>
+<p>Each step is a place to look when something is stuck.</p>
+<ol>
+<li><code>kubectl apply</code> sends the Deployment to the API server, which stores it in etcd.</li>
+<li>The <strong>Deployment controller</strong> sees a Deployment with no matching ReplicaSet and creates one.</li>
+<li>The <strong>ReplicaSet controller</strong> sees that it wants 4 pods and has 0, and creates 4 pod objects. They have no node yet.</li>
+<li>The <strong>scheduler</strong> filters and scores the nodes, and assigns each pod to one.</li>
+<li>The <strong>kubelet</strong> on that node pulls the image and starts the containers.</li>
+<li>The kubelet runs the readiness probe. Once it passes, the <strong>EndpointSlice controller</strong> marks the pod's IP as ready for its Service, and traffic arrives.</li>
+</ol>
+<p>No component called another. Each watched the API server and reacted. So a Kubernetes problem is usually found by asking &quot;which of these steps is the last one that happened?&quot;, the same habit as in lesson 01.</p>
+<h2 id="3-pods-deployments-services-namespaces">3. Pods, Deployments, Services, namespaces</h2>
+<h3 id="pod-replicaset-deployment">Pod, ReplicaSet, Deployment</h3>
+<p>A <strong>Pod</strong> is one or more containers that share a network address and are always placed together. Pods are disposable: a replacement has a new name and a new IP. A <strong>ReplicaSet</strong> keeps N identical pods alive. A <strong>Deployment</strong> manages ReplicaSets so that you can change versions. You write the Deployment and let it make the rest.</p>
+<p>You can see the layers in the names:</p>
+<pre><code class="language-console"><span class="gp">$ </span>kubectl<span class="w"> </span>-n<span class="w"> </span>shop<span class="w"> </span>get<span class="w"> </span>rs
+<span class="go">NAME              DESIRED   CURRENT   READY   AGE</span>
+<span class="go">orders-5d8f7c9b6  2         2         2       2d     # current version</span>
+<span class="go">orders-7b4c6d5f9  0         0         0       9d     # old version, kept at zero for rollback</span>
+
+<span class="gp">$ </span>kubectl<span class="w"> </span>-n<span class="w"> </span>shop<span class="w"> </span>get<span class="w"> </span>pods
+<span class="go">NAME                    READY   STATUS    RESTARTS   AGE</span>
+<span class="go">orders-5d8f7c9b6-x2k9p  1/1     Running   0          2d</span>
+<span class="go">orders-5d8f7c9b6-q7w4m  1/1     Running   0          5h</span>
+</code></pre>
+<p><code>orders</code> is the Deployment, the middle part is a hash of the pod template (so it identifies the ReplicaSet), and the last part identifies the pod. Two pods with different middle hashes mean a rollout is in progress.</p>
+<h3 id="rolling-updates">Rolling updates</h3>
+<p>When the pod template changes, the Deployment controller creates a new ReplicaSet and moves pods across gradually. Two numbers control the pace:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Meaning</th>
+<th>Higher means</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>maxSurge</code></td>
+<td>How many pods above the desired count may exist during a rollout</td>
+<td>Faster rollout, more spare capacity needed</td>
+</tr>
+<tr>
+<td><code>maxUnavailable</code></td>
+<td>How many pods below the desired count you will tolerate</td>
+<td>Faster rollout, less capacity for users meanwhile</td>
+</tr>
+</tbody>
+</table></div>
+<p>Both default to 25%. With 4 replicas, that allows as few as 3 serving during a rollout. A common safer choice is <code>maxUnavailable: 0</code> and <code>maxSurge: 1</code>: always 4 serving, replaced one at a time. The cost is time, because a slow-starting service takes four boot times to finish.</p>
+<p>A rolling update is only as safe as the <strong>readiness probe</strong>. The controller moves on when the new pod is Ready. If Ready means nothing, the rollout will cheerfully replace every good pod with a broken one.</p>
+<h3 id="the-shutdown-half-that-people-forget">The shutdown half that people forget</h3>
+<p>When a pod is removed, two things start at the same time: it is taken out of the Service, and it is told to stop. The first takes a moment to reach every node, so a pod that exits instantly drops requests. The usual fix is a short <code>preStop</code> sleep, inside the total budget <code>terminationGracePeriodSeconds</code> (default 30). When the budget ends, the container is killed outright.</p>
+<blockquote class="rule">
+<p><strong>Rule: size the grace period</strong></p>
+<p>Grace period = preStop + the longest request or job step you want to let finish + a margin. A 60-second sleep with the default 30-second grace can never finish, and the app gets almost no time to shut down cleanly.</p>
+</blockquote>
+<h3 id="services">Services</h3>
+<p>Pod IPs change constantly, so nothing should call them directly. A <strong>Service</strong> is a stable name and virtual IP in front of whichever pods currently match a <strong>label selector</strong> and are Ready.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Type</th>
+<th>Reachable from</th>
+<th>Use for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ClusterIP</code> (default)</td>
+<td>Inside the cluster only</td>
+<td>Service-to-service calls</td>
+</tr>
+<tr>
+<td><code>NodePort</code></td>
+<td>Any node's IP on a high port</td>
+<td>Rarely directly; often the plumbing under the next one</td>
+</tr>
+<tr>
+<td><code>LoadBalancer</code></td>
+<td>A cloud load balancer, public <strong>or internal</strong> depending on an annotation</td>
+<td>Callers outside the cluster</td>
+</tr>
+<tr>
+<td>Headless (<code>clusterIP: None</code>)</td>
+<td>DNS returns the pod IPs themselves</td>
+<td>Databases and clustered stores where each member matters</td>
+</tr>
+</tbody>
+</table></div>
+<p>A Service with no Ready pods still has an address and still resolves in DNS. Calls to it just fail. So <code>kubectl get endpointslices</code> is the first check when &quot;the service is up but nothing answers&quot;. <a href="04-internal-networking.html">Lesson 04</a> goes into the addresses.</p>
+<h3 id="namespaces">Namespaces</h3>
+<p>A <strong>namespace</strong> is a folder for names, such as <code>shop</code> or <code>payments</code>. It is the usual boundary for access rules, quotas and cleanup. It is <em>not</em> a network wall: by default a pod in one namespace can call a Service in any other, unless a NetworkPolicy says otherwise. Nor does it isolate machines: pods from many namespaces share the same nodes.</p>
+<h2 id="4-requests-limits-and-autoscaling">4. Requests, limits and autoscaling</h2>
+<h3 id="two-numbers-with-two-different-readers">Two numbers with two different readers</h3>
+<p>The <strong>request</strong> is read by the <em>scheduler</em>: &quot;reserve this much for me&quot;. The <strong>limit</strong> is enforced by the <em>Linux kernel</em> at run time: &quot;never let me exceed this&quot;.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>CPU</th>
+<th>Memory</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Request</td>
+<td>Reserves capacity; also sets your share when the node is busy</td>
+<td>Reserves capacity</td>
+</tr>
+<tr>
+<td>Going over the request</td>
+<td>Fine if the node has spare CPU</td>
+<td>Fine until the node runs short; then you are an early eviction candidate</td>
+</tr>
+<tr>
+<td>Going over the limit</td>
+<td><strong>Throttled</strong>: you get slow, not killed</td>
+<td><strong>OOMKilled</strong>: exit code 137</td>
+</tr>
+</tbody>
+</table></div>
+<p>CPU is compressible, because you can always wait for more. Memory is not. This is why a common recommendation is to always set a memory limit but be careful with CPU limits: a CPU limit can cause latency spikes even on an idle node.</p>
+<pre><code class="language-yaml"><span class="nt">resources</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">requests</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> cpu</span><span class="p">:</span><span class="w"> </span><span class="nv">500m</span><span class="p p-Indicator">,</span><span class="nt"> memory</span><span class="p">:</span><span class="w"> </span><span class="nv">1Gi</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="w">  </span><span class="nt">limits</span><span class="p">:</span><span class="w">   </span><span class="p p-Indicator">{</span><span class="nt"> memory</span><span class="p">:</span><span class="w"> </span><span class="nv">1Gi</span><span class="w"> </span><span class="p p-Indicator">}</span><span class="w">          </span><span class="c1"># no CPU limit, on purpose</span>
+</code></pre>
+<p>For a JVM, remember that the container limit and the heap cap are separate numbers (<a href="02-processes-vms-containers.html">lesson 02</a>). A process can hit a Java <code>OutOfMemoryError</code> with gigabytes of container memory unused, and Kubernetes will see nothing wrong.</p>
+<h3 id="qos-who-dies-first">QoS: who dies first</h3>
+<p>Kubernetes gives each pod a <strong>QoS class</strong>, worked out from requests and limits. When a node runs out of memory, the kubelet evicts pods that use more than their request first, then considers priority and how far over they are. The class is a good summary of where you stand.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Class</th>
+<th>Condition</th>
+<th>Under node memory pressure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Guaranteed</code></td>
+<td>Every container has requests equal to limits, for both CPU and memory</td>
+<td>Cannot exceed its request, so last to go</td>
+</tr>
+<tr>
+<td><code>Burstable</code></td>
+<td>Some requests or limits set, but not Guaranteed</td>
+<td>Middle; worst offenders over their request first</td>
+</tr>
+<tr>
+<td><code>BestEffort</code></td>
+<td>No requests or limits at all</td>
+<td>Always over its request of zero, so first to go</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="the-horizontal-pod-autoscaler">The horizontal pod autoscaler</h3>
+<p>The <strong>HPA</strong> is another loop. Every 15 seconds by default it compares a metric with a target and edits the replica count:</p>
+<pre><code class="language-text">desired = ceil( current replicas × current metric / target metric )
+</code></pre>
+<p>Example: 2 replicas at 50% with an 80% target. ceil(2 × 50/80) = ceil(1.25) = 2, so no change. At 130%: ceil(2 × 130/80) = ceil(3.25) = 4. Differences within about 10% are ignored, and scaling down waits 5 minutes by default, to avoid flapping.</p>
+<ul>
+<li><strong>The percentage is of the request, not of the machine.</strong> With a 1,000m request and a 50% target, it scales out when pods average above 500m. Change the request and you silently change the autoscaling.</li>
+<li><strong>CPU is the wrong metric for a queue consumer.</strong> A consumer blocked on a slow database uses little CPU while its backlog grows. Scale on the backlog itself, through an external metric such as consumer lag, up to the number of partitions (<a href="11-kafka.html">lesson 11</a>).</li>
+</ul>
+<p>When an HPA owns the count, do not also set <code>replicas</code> in the manifest, or every deploy will reset it.</p>
+<blockquote class="rule">
+<p><strong>Rule: protect yourself from voluntary disruption too</strong></p>
+<p>Nodes are drained all the time for cost and upgrades. If both pods of a two-pod service sit on drained nodes, both can go at once. A <strong>PodDisruptionBudget</strong> tells the drain how many it may take. It covers <em>voluntary</em> disruption only; it cannot stop a machine from crashing. Spread pods across nodes for that.</p>
+</blockquote>
+<h2 id="5-probes-how-kubernetes-decides-you-are-alive">5. Probes: how Kubernetes decides you are alive</h2>
+<p>The kubelet can ask your container three different questions. They share the same syntax, which hides how different the consequences are.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Probe</th>
+<th>The question</th>
+<th>If it fails</th>
+<th>Design it to check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>startup</strong></td>
+<td>Have you finished booting?</td>
+<td>Keep waiting; restart when the budget runs out. The other probes are paused until it passes</td>
+<td>The app is up. Give it a generous budget</td>
+</tr>
+<tr>
+<td><strong>readiness</strong></td>
+<td>Should you get traffic right now?</td>
+<td>Removed from the Service. Not restarted</td>
+<td>Can <em>this pod</em> serve a request?</td>
+</tr>
+<tr>
+<td><strong>liveness</strong></td>
+<td>Are you broken beyond recovery?</td>
+<td><strong>Container is killed and restarted</strong></td>
+<td>Only things a restart would fix</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="the-probe-arithmetic">The probe arithmetic</h3>
+<p>A probe has a time budget, and you should always compute it: roughly <code>initialDelaySeconds + failureThreshold × periodSeconds</code>. If your app's slowest boot takes longer, the probe kills it before it ever starts.</p>
+<p><strong>Worked example: the probe that prevents booting.</strong> An invented <code>catalogue</code> service boots in 60–80 s. Its startup budget is 10 + 10×10 = 110 s, which looks like enough. Then a node fails in a busy hour. Several pods boot together on the remaining nodes and compete for CPU, so a boot now takes 120 s. The probe kills each one mid-boot, and the restart adds even more load. That is a restart loop caused by the probe, not by the application. Raising <code>failureThreshold</code> to 30 (a 310 s budget) ends it.</p>
+<pre><code class="language-yaml"><span class="nt">startupProbe</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">httpGet</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> path</span><span class="p">:</span><span class="w"> </span><span class="nv">/health</span><span class="p p-Indicator">,</span><span class="nt"> port</span><span class="p">:</span><span class="w"> </span><span class="nv">8080</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="w">  </span><span class="nt">periodSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span>
+<span class="w">  </span><span class="nt">failureThreshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">30</span><span class="w">     </span><span class="c1"># up to 5 minutes to boot</span>
+<span class="nt">livenessProbe</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">httpGet</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> path</span><span class="p">:</span><span class="w"> </span><span class="nv">/health</span><span class="p p-Indicator">,</span><span class="nt"> port</span><span class="p">:</span><span class="w"> </span><span class="nv">8080</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="w">  </span><span class="nt">periodSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span>
+<span class="w">  </span><span class="nt">timeoutSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
+<span class="w">  </span><span class="nt">failureThreshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">6</span><span class="w">      </span><span class="c1"># strict, but only after boot</span>
+<span class="nt">readinessProbe</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">httpGet</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> path</span><span class="p">:</span><span class="w"> </span><span class="nv">/ready</span><span class="p p-Indicator">,</span><span class="nt"> port</span><span class="p">:</span><span class="w"> </span><span class="nv">8080</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="w">  </span><span class="nt">periodSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
+</code></pre>
+<p>Some teams instead delay <em>liveness</em> with a large <code>initialDelaySeconds</code>. It works, but a pod that hangs early is not restarted until the delay passes. A startup probe says the same thing better: generous while booting, strict afterwards.</p>
+<blockquote class="outage">
+<p><strong>Outage pattern: liveness as a death spiral</strong></p>
+<p>Suppose liveness checks the database. The database slows down for a minute. Every pod fails liveness at once, so every pod restarts at once. They all boot cold, all reconnect at once, and hit the struggling database harder. A dependency blip has become a full outage, caused by the safety mechanism. <strong>Liveness must never depend on anything a restart would not fix.</strong> Be careful with shared dependencies in readiness too: if every pod fails together, the Service has no backends at all.</p>
+</blockquote>
+<p>The safe, shallow choice is a <code>/health</code> that returns <code>200</code> from memory. That is good for liveness. Do not mistake it for &quot;the service works&quot;.</p>
+<h2 id="6-jobs-and-cronjobs-work-that-should-finish">6. Jobs and CronJobs: work that should finish</h2>
+<p>A Deployment wants its pods to run forever. A <strong>Job</strong> wants one to <em>succeed</em>, and retries until it does or gives up. A <strong>CronJob</strong> creates a Job on a schedule. So there are three layers, and each has its own setting about doing things again:</p>
+<figure><img src="../images/lesson-03-2.svg" alt="CronJob creates Jobs, a Job creates pods, a pod runs containers; concurrencyPolicy, backoffLimit and restartPolicy act at different layers" /><figcaption>Three layers, three different &quot;do it again&quot; settings. Setting one does not protect you from the others.</figcaption></figure>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default</th>
+<th>What to know</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>backoffLimit</code></td>
+<td><strong>6</strong></td>
+<td>Retries after failure, with growing delays (10 s, 20 s, 40 s… up to 6 min). Set 0 for work that must not repeat</td>
+</tr>
+<tr>
+<td><code>restartPolicy</code></td>
+<td>none; you must choose</td>
+<td><code>Never</code>: a failure makes a new pod, so you keep the logs. <code>OnFailure</code>: restart the container in place</td>
+</tr>
+<tr>
+<td><code>concurrencyPolicy</code></td>
+<td><code>Allow</code></td>
+<td><code>Forbid</code> skips a tick if the last Job is still running. <code>Replace</code> kills the old one</td>
+</tr>
+<tr>
+<td><code>startingDeadlineSeconds</code></td>
+<td>unset</td>
+<td>How late a missed tick may still start. Also limits a surprise run when you unsuspend</td>
+</tr>
+<tr>
+<td><code>activeDeadlineSeconds</code></td>
+<td>unset</td>
+<td>Hard time limit for the whole Job</td>
+</tr>
+<tr>
+<td><code>ttlSecondsAfterFinished</code></td>
+<td>unset</td>
+<td>Deletes the finished Job. Short values also delete your evidence</td>
+</tr>
+<tr>
+<td><code>timeZone</code></td>
+<td>the controller's zone, usually UTC</td>
+<td>Set it and stop converting in your head</td>
+</tr>
+</tbody>
+</table></div>
+<p>The Kubernetes documentation is explicit that a CronJob runs <em>approximately</em> once per tick: occasionally two Jobs may be created, or none. No combination of settings gives you exactly-once. <strong>The work itself has to be idempotent</strong>: safe to run twice.</p>
+<h3 id="what-a-typical-setup-looks-like">What a typical setup looks like</h3>
+<p>A common shape is a tiny pod that runs <code>curl</code> against a service, which does the real work:</p>
+<pre><code class="language-yaml"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">batch/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CronJob</span>
+<span class="nt">metadata</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt"> name</span><span class="p">:</span><span class="w"> </span><span class="nv">nightly-points</span><span class="p p-Indicator">,</span><span class="nt"> namespace</span><span class="p">:</span><span class="w"> </span><span class="nv">shop</span><span class="w"> </span><span class="p p-Indicator">}</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">schedule</span><span class="p">:</span><span class="w"> </span><span class="s">"0</span><span class="nv"> </span><span class="s">2</span><span class="nv"> </span><span class="s">*</span><span class="nv"> </span><span class="s">*</span><span class="nv"> </span><span class="s">*"</span>
+<span class="w">  </span><span class="nt">timeZone</span><span class="p">:</span><span class="w"> </span><span class="s">"Etc/UTC"</span>
+<span class="w">  </span><span class="nt">concurrencyPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Forbid</span>
+<span class="w">  </span><span class="nt">startingDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">300</span>
+<span class="w">  </span><span class="nt">jobTemplate</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">backoffLimit</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span>
+<span class="w">      </span><span class="nt">activeDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1800</span>
+<span class="w">      </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">restartPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Never</span>
+<span class="w">          </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">trigger</span>
+<span class="w">              </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">curlimages/curl:8.10.1</span>
+<span class="w">              </span><span class="nt">args</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"-fsS"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"-X"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"POST"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"http://loyalty.shop/jobs/nightly-points"</span><span class="p p-Indicator">]</span>
+</code></pre>
+<blockquote class="trap">
+<p><strong>Trap: &quot;Complete&quot; is the exit code of the last line</strong></p>
+<p>Many such jobs run a script: <code>curl …</code> and then <code>echo &quot;Job completed&quot;</code>. A shell script's exit code is that of its <strong>last</strong> command, and <code>echo</code> always succeeds. So a 500 from the service still shows as <code>Complete</code>. Using <code>curl -f</code> alone does not help if an <code>echo</code> follows it. Start the script with <code>set -e</code>, or make <code>curl -f</code> the last line.</p>
+</blockquote>
+<h2 id="7-where-it-bites">7. Where it bites</h2>
+<h3 id="worked-example-a-the-loop-that-gave-the-points-twice">Worked example A: the loop that gave the points twice</h3>
+<p><strong>Symptom:</strong> an invented shop awards loyalty points every night. One morning some customers have twice as many as they should.</p>
+<p><strong>The setup.</strong> A CronJob pod runs one <code>curl</code> to a <code>loyalty</code> endpoint, which loops over customers for about an hour. The manifest sets neither <code>backoffLimit</code> nor <code>concurrencyPolicy</code>.</p>
+<figure><img src="../images/lesson-03-3.svg" alt="Timeline: pod one calls the endpoint and dies after ten minutes while the server-side run continues; the Job starts pod two, which starts a second full run overlapping the first" /><figcaption>The pod was only the messenger. Killing the messenger did not cancel the message, and the replacement delivered it again.</figcaption></figure>
+<ol>
+<li><strong>The pod died, not the work.</strong> Its node was drained after ten minutes. The gateway logged that the client had disconnected. The server-side loop did not notice, and carried on.</li>
+<li><strong>The Job loop did its job.</strong> Desired: one success. Actual: one failed pod. Retry. It had no way to know the work was still in progress.</li>
+<li><strong>The application's guard had a blind spot.</strong> A &quot;tonight is done&quot; record is written only when the whole run <em>finishes</em>. Run 2 looked for it, found nothing, and began again from the first customer.</li>
+<li><strong>The last line of defence was missing.</strong> The points table accepted two entries with the same customer and date.</li>
+</ol>
+<p><strong>Fix:</strong> set <code>backoffLimit: 0</code> and <code>concurrencyPolicy: Forbid</code>. Notice which one matters here. <code>Forbid</code> stops two <em>Jobs</em> from overlapping, but both pods belonged to the <em>same</em> Job. Only <code>backoffLimit: 0</code> prevents this retry.</p>
+<blockquote class="rule">
+<p><strong>Rule: retries are a feature you must design for</strong></p>
+<p><code>backoffLimit: 0</code> narrows the window; it does not close it. The durable fix is an idempotency key, such as a unique index on (customer, date), that the store refuses to accept twice. A useful test for any scheduled job: &quot;if this runs twice, simultaneously, what happens?&quot; If the answer involves money, fix the code, not just the YAML.</p>
+</blockquote>
+<h3 id="worked-example-b-running-ready-and-dead">Worked example B: Running, Ready and dead</h3>
+<p><strong>Symptom:</strong> consumer-lag alerts fire for the shop's <code>stock-worker</code>. Its consumer group has no active members. The pod shows <code>1/1 Running</code>.</p>
+<p><strong>Inside the pod:</strong> a thread leak has exhausted the heap (<a href="02-processes-vms-containers.html">lesson 02</a> has the mechanism). Each Kafka listener thread that hits an <code>OutOfMemoryError</code> dies silently. The JVM does not exit, so the container does not exit, so the kubelet sees nothing to fix.</p>
+<p><strong>Why Kubernetes did not help:</strong> there were no probes. A container with no readiness probe counts as Ready as soon as it starts.</p>
+<p><strong>Which probe would have caught it?</strong> A plain <code>/health</code> might well not: the web threads can still answer while the listeners are dead. A useful liveness check for a consumer asks about its actual work:</p>
+<pre><code class="language-text">GET /live → 200 only if:
+    running listeners == expected listeners
+    and every poll loop has turned in the last 5 minutes   (an empty poll counts)
+# NOT "can I reach the broker?": a broker outage must not restart every consumer
+</code></pre>
+<p>A cheaper option for any JVM is <code>-XX:+ExitOnOutOfMemoryError</code>, which turns a half-dead process into a dead one. Kubernetes is very good at dead ones.</p>
+<h3 id="worked-example-c-the-same-yaml-on-a-different-cluster">Worked example C: the same YAML on a different cluster</h3>
+<p>Move manifests between two providers and the Kubernetes objects mostly come across unchanged. What breaks is the assumptions <em>around</em> them:</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Assumption</th>
+<th>Why it may stop being true</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Boot time fits the probe budget</td>
+<td>A dependency is now further away, so connecting at boot takes longer</td>
+</tr>
+<tr>
+<td>A <code>LoadBalancer</code> is private</td>
+<td>Each provider has its own annotation; an unknown one is ignored, and the usual default is <strong>public</strong></td>
+</tr>
+<tr>
+<td>A short service name resolves</td>
+<td>Custom DNS rules lived in the old cluster's DNS config</td>
+</tr>
+<tr>
+<td>Block storage behaves the same</td>
+<td>Storage classes have different names, speeds and zone rules</td>
+</tr>
+<tr>
+<td>A CronJob runs in one place</td>
+<td>During the move there are two clusters, and both copies may be active</td>
+</tr>
+</tbody>
+</table></div>
+<p>The last one is subtle. Kubernetes guarantees nothing <em>across</em> clusters. Keep one copy suspended at all times, and set <code>startingDeadlineSeconds</code> so that unsuspending does not trigger a catch-up run. <a href="16-cloud-migrations.html">Lesson 16</a> covers migrations.</p>
+<h2 id="8-configmaps-and-secrets">8. ConfigMaps and Secrets</h2>
+<p>Configuration should not be built into the image, or every change needs a new build. A <strong>ConfigMap</strong> holds plain settings. A <strong>Secret</strong> holds sensitive ones. Both reach a container as environment variables or as files.</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th></th>
+<th>Environment variable</th>
+<th>Mounted file</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>When it updates</td>
+<td>Only when the container restarts</td>
+<td>Within a minute or two, in the running pod (not with <code>subPath</code>)</td>
+</tr>
+<tr>
+<td>Does the app notice?</td>
+<td>No, until restart</td>
+<td>Only if the app re-reads the file</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote class="trap">
+<p><strong>Trap: a Secret is not encrypted by being a Secret</strong></p>
+<p>Its values are base64-encoded, which anyone can reverse. The protection is access control, plus optional encryption in etcd. Never commit a plain <code>kind: Secret</code> manifest to git.</p>
+</blockquote>
+<p>Changing a ConfigMap does not restart anything, so a common question is &quot;I changed the setting, why is nothing different?&quot; A standard Helm trick is to put a checksum of the ConfigMap in the pod template. A changed setting changes the template, which triggers a normal rolling update:</p>
+<pre><code class="language-yaml"><span class="nt">annotations</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">checksum/config</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{{</span><span class="w"> </span><span class="nv">include (print $.Template.BasePath "/configmap.yaml") . | sha256sum</span><span class="w"> </span><span class="p p-Indicator">}}</span>
+</code></pre>
+<p><a href="05-config-secrets.html">Lesson 05</a> covers configuration properly.</p>
+<h2 id="9-a-kubectl-debugging-workflow">9. A kubectl debugging workflow</h2>
+<p>Go from the outside in, and let the status tell you which loop is stuck.</p>
+<pre><code class="language-bash">kubectl<span class="w"> </span>-n<span class="w"> </span>NS<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-o<span class="w"> </span>wide<span class="w">                 </span><span class="c1"># 1. what state, how many restarts, which node</span>
+kubectl<span class="w"> </span>-n<span class="w"> </span>NS<span class="w"> </span>describe<span class="w"> </span>pod<span class="w"> </span>POD<span class="w">                 </span><span class="c1"># 2. read the Events at the bottom first</span>
+kubectl<span class="w"> </span>-n<span class="w"> </span>NS<span class="w"> </span>logs<span class="w"> </span>POD<span class="w"> </span>--previous<span class="w">              </span><span class="c1"># 3. the container that crashed, not the new one</span>
+kubectl<span class="w"> </span>-n<span class="w"> </span>NS<span class="w"> </span>get<span class="w"> </span>endpointslices<span class="w"> </span>-l<span class="w"> </span>kubernetes.io/service-name<span class="o">=</span>SVC<span class="w">   </span><span class="c1"># 4. can it receive traffic?</span>
+kubectl<span class="w"> </span>-n<span class="w"> </span>NS<span class="w"> </span>rollout<span class="w"> </span>status<span class="w"> </span>deploy/NAME<span class="w">       </span><span class="c1"># 5. is a rollout stuck?</span>
+kubectl<span class="w"> </span>-n<span class="w"> </span>NS<span class="w"> </span>get<span class="w"> </span>events<span class="w"> </span>--sort-by<span class="o">=</span>.lastTimestamp
+</code></pre>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Which step stopped</th>
+<th>Usual causes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Pending</code></td>
+<td>Scheduler found no node</td>
+<td>Requests too big, node selector or taint mismatch, unbound volume</td>
+</tr>
+<tr>
+<td><code>ImagePullBackOff</code></td>
+<td>Kubelet cannot get the image</td>
+<td>Wrong tag, missing registry credentials</td>
+</tr>
+<tr>
+<td><code>CrashLoopBackOff</code></td>
+<td>The container keeps exiting</td>
+<td>Application error on boot, missing config, or the liveness probe killing it</td>
+</tr>
+<tr>
+<td><code>OOMKilled</code> (137)</td>
+<td>Kernel enforced the memory limit</td>
+<td>Leak, or a limit below the real working set</td>
+</tr>
+<tr>
+<td><code>Running</code> but <code>0/1</code></td>
+<td>Readiness failing</td>
+<td>Dependency down, wrong probe path, still booting</td>
+</tr>
+<tr>
+<td><code>Running</code>, <code>1/1</code>, not working</td>
+<td><strong>No loop can see it</strong></td>
+<td>Worked example B. Look inside: logs, thread dump, consumer lag</td>
+</tr>
+<tr>
+<td><code>Terminating</code> for ages</td>
+<td>Shutdown not finishing</td>
+<td>Long preStop, finalizers, lost node</td>
+</tr>
+</tbody>
+</table></div>
+<p>Evidence expires: Kubernetes keeps events for about an hour by default, and Jobs with a short <code>ttlSecondsAfterFinished</code> delete their own logs. Collect before you experiment.</p>
+<h2 id="10-practice">10. Practice</h2>
+<p><strong>Q1.</strong> A CronJob has <code>concurrencyPolicy: Forbid</code>, and runs every 5 minutes. Its pod is evicted halfway through. Can the work run twice?</p>
+<details><summary>Reasoning</summary>
+<p>Yes. <code>Forbid</code> only stops a new Job from starting while another is active. The eviction fails a pod <em>within</em> the Job, and with the default <code>backoffLimit: 6</code> the Job creates a replacement that starts from the beginning. If the pod was only calling an endpoint, the first call may still be running on the server. You need <code>backoffLimit: 0</code> as well, and idempotent work underneath.</p>
+</details>
+<p><strong>Q2.</strong> A service has liveness with <code>initialDelaySeconds: 30</code>, <code>periodSeconds: 10</code>, <code>failureThreshold: 3</code>. It boots in 45 s on a quiet node. Pods are stuck in <code>CrashLoopBackOff</code> during a busy evening, but the logs show no error. What is happening?</p>
+<details><summary>Reasoning</summary>
+<p>The budget is about 30 + 3×10 = 60 s. Under CPU contention the 45 s boot stretches past 60 s, so the kubelet kills the container mid-boot. Logs show no error because the application never failed. <code>kubectl describe</code> will show &quot;Liveness probe failed&quot; followed by &quot;Killing&quot;. Add a startup probe with several minutes of budget; do not weaken liveness permanently.</p>
+</details>
+<p><strong>Q3.</strong> <code>kubectl get pods</code> shows 4/4 pods Running and Ready, but callers get connection errors from the Service. Name two checks.</p>
+<details><summary>Reasoning</summary>
+<p>First the EndpointSlices: if they are empty, the Service's selector does not match the pods' labels, so Ready pods exist but this Service does not know them. If they are populated, check <code>targetPort</code> against the port the container really listens on. Both are &quot;everything looks healthy&quot; bugs, because no loop compares a Service's selector with your intention.</p>
+</details>
+<p><strong>Q4.</strong> You raise a service's CPU request from 500m to 1,000m to be safe. The HPA target stays at 50%. What happens to the replica count at the same traffic?</p>
+<details><summary>Reasoning</summary>
+<p>It roughly halves (until it reaches the minimum). The HPA measures usage as a percentage of the request. The same 400m of real usage was 80% and is now 40%. Each pod will now run hotter before scaling starts, at 500m instead of 250m. Requests and autoscaling targets must be changed together.</p>
+</details>
+<h2 id="11-cheat-sheet">11. Cheat sheet</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>You want to…</th>
+<th>Command or setting</th>
+<th>Remember</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>See why a pod is unhappy</td>
+<td><code>kubectl describe pod</code></td>
+<td>Events are at the bottom</td>
+</tr>
+<tr>
+<td>See why it crashed</td>
+<td><code>kubectl logs --previous</code></td>
+<td>Without it you read the new container</td>
+</tr>
+<tr>
+<td>Find out if traffic can reach it</td>
+<td><code>kubectl get endpointslices</code></td>
+<td>Empty = nothing behind the Service</td>
+</tr>
+<tr>
+<td>Undo a bad release</td>
+<td><code>kubectl rollout undo deploy/X</code></td>
+<td>Under GitOps, revert in git instead (<a href="06-deployment-gitops.html">lesson 06</a>)</td>
+</tr>
+<tr>
+<td>Restart cleanly</td>
+<td><code>kubectl rollout restart deploy/X</code></td>
+<td>Rolling, respects readiness</td>
+</tr>
+<tr>
+<td>Make a double run harmless</td>
+<td><code>backoffLimit: 0</code> + <code>concurrencyPolicy: Forbid</code> + idempotent code</td>
+<td>All three</td>
+</tr>
+<tr>
+<td>Survive slow boots</td>
+<td><code>startupProbe</code> with budget &gt; worst boot</td>
+<td>delay + threshold × period</td>
+</tr>
+<tr>
+<td>Stop traffic without a restart</td>
+<td>Fail readiness</td>
+<td>Liveness restarts; readiness does not</td>
+</tr>
+<tr>
+<td>Be evicted last</td>
+<td>requests = limits</td>
+<td>QoS <code>Guaranteed</code></td>
+</tr>
+<tr>
+<td>Survive node drains</td>
+<td>2+ replicas and a PodDisruptionBudget</td>
+<td>A budget on 1 replica can block drains</td>
+</tr>
+<tr>
+<td>Make a config change take effect</td>
+<td>Roll the pods</td>
+<td>Environment variables are read once</td>
+</tr>
+</tbody>
+</table></div>
+</article><div class="pn"><a href="02-processes-vms-containers.html"><small>Previous</small>Processes, VMs and containers</a><a class="nx" href="04-internal-networking.html"><small>Next</small>Internal networking and service discovery</a></div><footer>All shops, services, addresses and numbers in the examples are invented.</footer></main><aside aria-label="On this page"><b>On this page</b><ol><li><a href="#1-the-one-idea-desired-state-and-a-loop">1. The one idea: desired state and a loop</a></li><li><a href="#2-the-control-plane-who-does-what">2. The control plane: who does what</a></li><li><a href="#3-pods-deployments-services-namespaces">3. Pods, Deployments, Services, namespaces</a></li><li><a href="#4-requests-limits-and-autoscaling">4. Requests, limits and autoscaling</a></li><li><a href="#5-probes-how-kubernetes-decides-you-are-alive">5. Probes: how Kubernetes decides you are alive</a></li><li><a href="#6-jobs-and-cronjobs-work-that-should-finish">6. Jobs and CronJobs: work that should finish</a></li><li><a href="#7-where-it-bites">7. Where it bites</a></li><li><a href="#8-configmaps-and-secrets">8. ConfigMaps and Secrets</a></li><li><a href="#9-a-kubectl-debugging-workflow">9. A kubectl debugging workflow</a></li><li><a href="#10-practice">10. Practice</a></li><li><a href="#11-cheat-sheet">11. Cheat sheet</a></li></ol><button class="reveal">Show all answers</button></aside></div><script src="../site.js"></script></body></html>

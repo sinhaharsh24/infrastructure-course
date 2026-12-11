@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12.0 -12.0 924.0 194.0" role="img" aria-label="Six hops: DNS, TCP, TLS, reverse proxy, auth gate, application"><style>.svg-ink{fill:#141A21}.svg-muted{fill:#5A6672}.svg-accent{fill:#0B7285}.svg-warn{fill:#B26B00}.svg-danger{fill:#B3261E}.stroke-line{stroke:#CBD3DA;fill:none}.stroke-accent{stroke:#0B7285;fill:none}.stroke-muted{stroke:#5A6672;fill:none}.stroke-warn{stroke:#B26B00;fill:none}.stroke-danger{stroke:#B3261E;fill:none}.fill-surface{fill:#FFFFFF}.fill-sunken{fill:#E7EBEF}.svg-label{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.svg-title{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.08em}</style><rect x="-12.0" y="-12.0" width="924.0" height="194.0" fill="#F2F4F6"/>
+        <defs><marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" class="svg-muted"/></marker></defs>
+        <text x="0" y="14" class="svg-title svg-accent">ONE BROWSER REQUEST</text>
+        <rect x="0"   y="28" width="130" height="58" rx="9" class="fill-surface stroke-line"/>
+        <text x="10" y="50" class="svg-label svg-ink">1 · DNS</text><text x="10" y="70" class="svg-label svg-muted">name → IP</text>
+        <path d="M130 57 L150 57" class="stroke-muted" marker-end="url(#ar)"/>
+        <rect x="152" y="28" width="130" height="58" rx="9" class="fill-surface stroke-line"/>
+        <text x="162" y="50" class="svg-label svg-ink">2 · TCP</text><text x="162" y="70" class="svg-label svg-muted">IP:443 reachable?</text>
+        <path d="M282 57 L302 57" class="stroke-muted" marker-end="url(#ar)"/>
+        <rect x="304" y="28" width="130" height="58" rx="9" class="fill-surface stroke-line"/>
+        <text x="314" y="50" class="svg-label svg-ink">3 · TLS</text><text x="314" y="70" class="svg-label svg-muted">cert + encryption</text>
+        <path d="M434 57 L454 57" class="stroke-muted" marker-end="url(#ar)"/>
+        <rect x="456" y="28" width="130" height="58" rx="9" class="fill-surface stroke-line"/>
+        <text x="466" y="50" class="svg-label svg-ink">4 · proxy / LB</text><text x="466" y="70" class="svg-label svg-muted">route by host+path</text>
+        <path d="M586 57 L606 57" class="stroke-muted" marker-end="url(#ar)"/>
+        <rect x="608" y="28" width="130" height="58" rx="9" class="fill-sunken stroke-accent"/>
+        <text x="618" y="50" class="svg-label svg-ink">5 · auth gate</text><text x="618" y="70" class="svg-label svg-muted">who are you?</text>
+        <path d="M738 57 L758 57" class="stroke-muted" marker-end="url(#ar)"/>
+        <rect x="760" y="28" width="130" height="58" rx="9" class="fill-surface stroke-line"/>
+        <text x="770" y="50" class="svg-label svg-ink">6 · app</text><text x="770" y="70" class="svg-label svg-muted">+ its DB, cache…</text>
+        <text x="0"   y="118" class="svg-label svg-warn">fails as: NXDOMAIN /</text><text x="0" y="134" class="svg-label svg-warn">wrong IP</text>
+        <text x="152" y="118" class="svg-label svg-warn">timeout /</text><text x="152" y="134" class="svg-label svg-warn">connection refused</text>
+        <text x="304" y="118" class="svg-label svg-warn">cert error</text>
+        <text x="456" y="118" class="svg-label svg-warn">404 / 502 / 503 /</text><text x="456" y="134" class="svg-label svg-warn">504 from proxy</text>
+        <text x="608" y="118" class="svg-label svg-warn">redirect loop /</text><text x="608" y="134" class="svg-label svg-warn">401 / 403</text>
+        <text x="760" y="118" class="svg-label svg-warn">500, slow, or</text><text x="760" y="134" class="svg-label svg-warn">wrong answer</text>
+      </svg>
